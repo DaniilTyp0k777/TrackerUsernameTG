@@ -1,0 +1,5 @@
+telethon>=1.36
+python-socks[asyncio]>=2.4   # SOCKS5-прокси для telethon
+aiohttp>=3.9                 # запросы к fragment.com
+aiohttp-socks>=0.8           # SOCKS5-прокси для aiohttp
+rich>=13.7                   # CLI-таблица
