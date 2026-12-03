@@ -1,0 +1,75 @@
+"""
+config.py — загрузка настроек из config.json (+ переопределение через переменные окружения).
+
+Пример — в config.example.json. Секреты (api_id, api_hash, прокси с паролями)
+храни только в config.json — он добавлен в .gitignore.
+"""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+@dataclass
+class Config:
+    # Ключи приложения Telegram: https://my.telegram.org -> API development tools
+    api_id: int = 0
+    api_hash: str = ""
+
+    # Файлы сессий telethon. Несколько аккаунтов = нагрузка делится между ними.
+    sessions: list[str] = field(default_factory=lambda: ["sessions/main"])
+
+    # Пул SOCKS5-прокси: "socks5://user:pass@host:port" или "host:port".
+    proxies: list[str] = field(default_factory=list)
+
+    # Случайная пауза между запросами к Telegram (секунды) — на каждый аккаунт.
+    delay_min: float = 5.0
+    delay_max: float = 15.0
+
+    # Запас сверх FloodWait, чтобы не попасть в повторный флуд сразу после паузы.
+    flood_extra_sleep: int = 10
+
+    # Проверять ли Fragment для занятых/коротких ников.
+    fragment_check: bool = True
+    fragment_delay_min: float = 1.0
+    fragment_delay_max: float = 3.0
+    fragment_proxy: bool = True   # ходить на fragment.com через тот же пул прокси
+
+    db_path: str = "data/cache.sqlite3"
+    results_dir: str = "results"
+    dictionary_dir: str = "dictionaries"
+
+    def validate(self) -> None:
+        if not self.api_id or not self.api_hash:
+            raise ValueError(
+                "Не заданы api_id/api_hash. Заполни config.json "
+                "или переменные окружения TG_API_ID и TG_API_HASH."
+            )
+        if not self.sessions:
+            raise ValueError("Список sessions пуст — нужен хотя бы один аккаунт.")
+        if self.delay_min < 0 or self.delay_max < self.delay_min:
+            raise ValueError("Некорректные delay_min/delay_max.")
+
+
+def load_config(path: str | Path = "config.json") -> Config:
+    """Читает JSON-конфиг (если есть) и применяет переменные окружения."""
+    data: dict = {}
+    file = Path(path)
+    if file.exists():
+        data = json.loads(file.read_text(encoding="utf-8"))
+
+    known = Config.__dataclass_fields__.keys()
+    cfg = Config(**{k: v for k, v in data.items() if k in known})
+
+    # Переменные окружения важнее файла — удобно, чтобы не хранить ключи на диске.
+    if os.getenv("TG_API_ID"):
+        cfg.api_id = int(os.environ["TG_API_ID"])
+    if os.getenv("TG_API_HASH"):
+        cfg.api_hash = os.environ["TG_API_HASH"]
+    if os.getenv("TG_PROXIES"):
+        cfg.proxies = [p.strip() for p in os.environ["TG_PROXIES"].split(",") if p.strip()]
+
+    cfg.api_id = int(cfg.api_id or 0)
+    return cfg

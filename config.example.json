@@ -1,0 +1,19 @@
+{
+  "api_id": 1234567,
+  "api_hash": "your_api_hash_from_my_telegram_org",
+  "sessions": ["sessions/main"],
+  "proxies": [
+    "socks5://user:password@1.2.3.4:1080",
+    "5.6.7.8:1080"
+  ],
+  "delay_min": 5,
+  "delay_max": 15,
+  "flood_extra_sleep": 10,
+  "fragment_check": true,
+  "fragment_delay_min": 1,
+  "fragment_delay_max": 3,
+  "fragment_proxy": true,
+  "db_path": "data/cache.sqlite3",
+  "results_dir": "results",
+  "dictionary_dir": "dictionaries"
+}

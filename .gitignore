@@ -1,0 +1,14 @@
+# Секреты и локальные данные
+config.json
+sessions/
+*.session
+*.session-journal
+data/
+results/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
