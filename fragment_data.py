@@ -32,6 +32,7 @@ import pandas as pd
 from wordlists import load_dictionary
 
 DEFAULT_DATA_DIR = "fragment_data"
+PROJECT_ROOT = Path(__file__).resolve().parent
 
 # Статусы в таблице fragment_sales.
 SOLD, AUCTION, FOR_SALE = "sold", "auction", "sale"
@@ -204,11 +205,27 @@ def parse_table_file(path: Path) -> list[Sale]:
     return sales
 
 
+def read_text_any(path: Path) -> str:
+    """
+    Читает выгрузку в любой типичной для Windows кодировке: UTF-8 (с BOM и без),
+    UTF-16 (Блокнот «Юникод»), cp1251. Переводы строк CRLF/LF не важны.
+    """
+    raw = path.read_bytes()
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16")
+    for enc in ("utf-8-sig", "cp1251"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def parse_file(path: str | Path) -> list[Sale]:
     """Автоопределение формата: выгрузка fragment.com или таблица."""
     path = Path(path)
-    text = path.read_text(encoding="utf-8", errors="replace")
-    if "\n.t.me" in text:
+    text = read_text_any(path)
+    if "\n.t.me" in text.replace("\r\n", "\n"):
         return parse_fragment_dump(text, path.name)
     return parse_table_file(path)
 
@@ -324,23 +341,63 @@ class FragmentDB:
         """Демо-база из реальных продаж — когда своих файлов нет."""
         return self.upsert(Sale(n, p, SOLD, "", "demo") for n, p in DEMO_SALES)
 
-    def ensure_data(self, data_dir: str | Path = DEFAULT_DATA_DIR) -> str:
+    @staticmethod
+    def resolve_dir(data_dir: str | Path) -> Path:
         """
-        Импортирует из data_dir файлы, которых еще нет в базе (новые выгрузки
-        подхватываются автоматически). Если база пуста и файлов нет — демо.
+        Папка с выгрузками. Относительный путь ищется сначала от текущей папки,
+        потом от папки проекта: запуск из IDE с другой рабочей папкой не должен
+        молча переключать программу на демо-базу.
         """
         folder = Path(data_dir)
-        known = {r[0] for r in self.conn.execute("SELECT DISTINCT source FROM fragment_sales")}
+        if folder.is_absolute() or folder.is_dir():
+            return folder
+        return PROJECT_ROOT / folder
+
+    def ensure_data(self, data_dir: str | Path = DEFAULT_DATA_DIR) -> str:
+        """
+        Импортирует из data_dir ВСЕ выгрузки (*.txt / *.csv / *.tsv): новые файлы и
+        файлы, которые изменились с прошлого импорта (размер или время изменения).
+        Если реальных данных нет — загружается демо-база (см. is_demo_only).
+        """
+        folder = self.resolve_dir(data_dir)
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS fragment_files ("
+            "name TEXT PRIMARY KEY, size INTEGER, mtime_ns INTEGER, rows INTEGER, imported_at TEXT)"
+        )
+        known = {name: (size, mtime) for name, size, mtime in
+                 self.conn.execute("SELECT name, size, mtime_ns FROM fragment_files")}
         report: dict[str, int] = {}
         if folder.is_dir():
             for file in sorted(folder.iterdir()):
-                if file.suffix.lower() in (".txt", ".csv", ".tsv") and file.name not in known:
-                    report.update(self.import_path(file))
-        if sum(report.values()):
-            return "импортировано: " + ", ".join(f"{k} ({v})" for k, v in report.items())
-        if self.count():
-            return f"в базе {self.count()} записей Fragment"
-        return f"файлов нет — загружена демо-база ({self.seed_demo()} реальных продаж)"
+                if file.suffix.lower() not in (".txt", ".csv", ".tsv"):
+                    continue
+                stat = file.stat()
+                if known.get(file.name) == (stat.st_size, stat.st_mtime_ns):
+                    continue
+                rows = self.import_path(file).get(file.name, 0)
+                report[file.name] = rows
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO fragment_files VALUES (?, ?, ?, ?, ?)",
+                    (file.name, stat.st_size, stat.st_mtime_ns, rows,
+                     datetime.now().isoformat(timespec="seconds")),
+                )
+            self.conn.commit()
+        if not self.count():
+            return f"выгрузок нет в {folder} — загружена демо-база ({self.seed_demo()} продаж)"
+        sold, auction = self.status_counts()
+        files = ", ".join(f"{k} ({v})" for k, v in report.items())
+        head = f"импортировано: {files}; " if report else ""
+        return f"{head}в базе {sold} продаж и {auction} аукционов Fragment"
+
+    def status_counts(self) -> tuple[int, int]:
+        rows = dict(self.conn.execute("SELECT status, COUNT(*) FROM fragment_sales GROUP BY status"))
+        return rows.get(SOLD, 0), rows.get(AUCTION, 0) + rows.get(FOR_SALE, 0)
+
+    def is_demo_only(self) -> bool:
+        """True, если в базе нет ни одной реальной выгрузки (только DEMO_SALES)."""
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM fragment_sales WHERE source != 'demo'").fetchone()
+        return row[0] == 0
 
     # --- чтение ------------------------------------------------------
     def count(self) -> int:

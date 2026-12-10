@@ -35,7 +35,7 @@ BANAL_ROOT_PENALTY = 4       # за каждый заезженный корен
 VOWELS = set("aeiouy")
 
 # Короткие слова, которые считаем корнями, хотя в них 2 буквы.
-SHORT_ROOTS = {"ai", "io", "my", "go", "up", "hq", "ox"}
+SHORT_ROOTS = {"ai", "io", "my", "go", "up", "me", "hq", "ox"}
 
 # Слова с негативной окраской: ник с ними продается хуже (bug, scam, dump...).
 NEGATIVE_WORDS = {
@@ -78,6 +78,7 @@ class UsernameAnalysis:
     parts: dict[str, float]         # вклад каждой части
     report: str                     # короткое объяснение для таблицы
     hint: str = ""                  # похожая продажа на Fragment
+    value_breakdown: str = ""       # разбивка оценки TON по компонентам (valuation.py)
 
 
 class Analyzer:
@@ -138,6 +139,27 @@ class Analyzer:
             best[i] = cand
         covered, _, roots = best[n]
         return roots, covered / n
+
+    def split2(self, letters: str) -> Optional[list[str]]:
+        """
+        Разбиение ровно на два словарных слова, даже если ник сам есть в словаре:
+        paybox -> [pay, box], neobank -> [neo, bank], checkup -> [check, up].
+        Из нескольких вариантов берем тот, где короткая часть длиннее. None — не делится.
+        """
+        best: Optional[list[str]] = None
+        for i in range(2, len(letters) - 1):
+            head, tail = letters[:i], letters[i:]
+            if head in self.words and tail in self.words:
+                if best is None or min(len(head), len(tail)) > min(map(len, best)):
+                    best = [head, tail]
+        return best
+
+    def parts_of(self, letters: str) -> list[str]:
+        """Корни для генофонда: словарное слово-склейку (paybox) делим на два слова."""
+        roots, cov = self.segment(letters)
+        if len(roots) == 1 and cov == 1.0:
+            return self.split2(letters) or roots
+        return roots if cov == 1.0 else []
 
     # ------------------------------------------------------------------
     # 1. Семантика
@@ -378,6 +400,11 @@ class Analyzer:
         pred = self.analyze_predictability(name, roots)
 
         valuation = self.valuator.estimate(name) if self.valuator else None
+        if valuation is not None and "fragment_sale" not in valuation.parts:
+            # Звучание и вид (0.75..1.25): ники одной длины и схемы оцениваются по-разному.
+            form = round(0.75 + 0.5 * (0.6 * pho.score / 25 + 0.4 * vis.score / 15), 2)
+            valuation.parts["form"] = form
+            valuation.value_ton = round(valuation.value_ton * form, 1)
         hint = self.fragment_hint(valuation)
         liq, liq_note = self.liquidity_points(name, roots)
         # Веса: длина 15 + ликвидность 20 + семантика 35 + фонетика 20 + визуал 10 = 100.
@@ -396,7 +423,8 @@ class Analyzer:
         notes = pred.notes + ([liq_note] if liq_note else []) + sem.notes + pho.notes + vis.notes
         report = " · ".join([head] + notes[:4])
         value = valuation.value_ton if valuation else 0.0
-        return UsernameAnalysis(name, score, value, parts, report, hint)
+        return UsernameAnalysis(name, score, value, parts, report, hint,
+                                valuation.breakdown() if valuation else "")
 
 
 # ---------------------------------------------------------------------------

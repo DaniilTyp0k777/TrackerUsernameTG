@@ -45,8 +45,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from wordlists import (BANAL_ROOT_LIMIT, BANAL_SUFFIXES, PREMIUM_CATEGORIES, RARE_CATEGORIES,
-                       flatten, load_dictionary, words_by_category)
+from wordlists import (BANAL_ROOT_LIMIT, BANAL_SUFFIXES, HEAD_WORDS, PREMIUM_CATEGORIES,
+                       RARE_CATEGORIES, TAIL_WORDS, flatten, load_dictionary, words_by_category)
 
 # ---------------------------------------------------------------------------
 # Константы
@@ -86,6 +86,12 @@ LEET_MIN_WORD = 7
 
 # Валидный юзернейм Telegram: буква в начале, затем a-z/0-9/_, без "_" в конце.
 VALID_RE = re.compile(r"^[a-z][a-z0-9_]*[a-z0-9]$")
+# Статус стартовых особей генофонда: реальные продажи Fragment (payme, neobank).
+SEED_STATUS = "Seed"
+SEED_SCORE = 70
+# Пока в генофонде меньше стольких особей, его дополняют сиды с Fragment.
+SEED_POOL_MIN = 20
+
 # Жесткий минимум: ники короче 5 символов не генерируются (обычный Telegram
 # их не принимает, а 4-символьные бывают только коллекционными на Fragment).
 MIN_LENGTH = 5
@@ -140,7 +146,13 @@ class GenePool:
 
     @staticmethod
     def fitness(score: float, value_ton: float, status: Optional[str]) -> float:
-        """Пригодность особи: балл + логарифм цены + бонус за свободный ник."""
+        """
+        Пригодность особи: балл + логарифм цены + бонус за свободный ник.
+        Сиды с Fragment: цена — реальная сделка, но сам ник занят, поэтому
+        логарифм цены берется с половинным весом.
+        """
+        if status == SEED_STATUS:
+            return score + 5 * math.log10(max(value_ton, 0) + 1)
         bonus = 15 if status == "Available" else 0
         return score + 10 * math.log10(max(value_ton, 0) + 1) + bonus
 
@@ -157,8 +169,35 @@ class GenePool:
         В генофонд попадают ТОЛЬКО свободные ники (Available) — их корни реально
         работают. Пороги скора и стоимости main.py проверяет до вызова add_many.
         Занятые (в т.ч. каналами), непроверенные (dry-run) и прочие — нет.
+        Исключение — сиды (status Seed): реальные продажи Fragment для старта эволюции.
         """
-        return status == "Available"
+        return status in ("Available", SEED_STATUS)
+
+    def seed_count(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM gene_pool WHERE status = ?",
+                                 (SEED_STATUS,)).fetchone()[0]
+
+    def add_seeds(self, seeds: list[tuple[str, float]]) -> int:
+        """
+        Сиды (ник, цена продажи) — если своих особей меньше SEED_POOL_MIN. Когда
+        своих свободных находок становится достаточно, сиды удаляются.
+        """
+        own = self.count() - self.seed_count()
+        if own >= SEED_POOL_MIN:
+            self.conn.execute("DELETE FROM gene_pool WHERE status = ?", (SEED_STATUS,))
+            self.conn.commit()
+            return 0
+        now = datetime.now().isoformat(timespec="seconds")
+        added = 0
+        for name, price in seeds:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO gene_pool (username, score, value_ton, status, source, "
+                "generation, added_at) VALUES (?, ?, ?, ?, 'fragment', 0, ?)",
+                (name, SEED_SCORE, float(price), SEED_STATUS, now),
+            )
+            added += cur.rowcount
+        self.conn.commit()
+        return added
 
     def prune(self) -> int:
         """Убирает из пула записи, которые не проходят qualifies() (например, из старых версий)."""
@@ -217,10 +256,10 @@ class UsernameGenerator:
     # Smart Generate — только ликвидные стратегии:
     SMART_MIX = {"market": 0.55, "themed": 0.25, "word": 0.10, "portmanteau": 0.10}
     # Интерактивный режим: эволюция генофонда + редкие словари + немного рыночных стратегий.
-    EVOLVED_MIX = {"evolved": 0.35, "rare": 0.35, "market": 0.15, "themed": 0.10, "word": 0.05}
+    EVOLVED_MIX = {"evolved": 0.45, "rare": 0.15, "market": 0.15, "themed": 0.15, "word": 0.10}
     # Базовые доли для обучающегося режима; learning.StrategyAllocator сдвигает их
-    # к стратегиям с высокой долей свободных (но не ниже 10% каждой).
-    LEARNING_MIX = {"evolved": 0.30, "rare": 0.25, "themed": 0.20, "market": 0.15, "word": 0.10}
+    # к стратегиям с высокой долей свободных (evolved >= 40%, остальные >= 10%, rare <= 15%).
+    LEARNING_MIX = {"evolved": 0.45, "themed": 0.15, "market": 0.15, "rare": 0.12, "word": 0.13}
 
     # Вероятность мутации потомка при скрещивании.
     MUTATION_RATE = 0.35
@@ -263,6 +302,15 @@ class UsernameGenerator:
         self.banned_prefixes: set[str] = set()
         self.banned_suffixes: set[str] = set()
         self._root_uses: Counter[str] = Counter()
+        # Ники, которые нельзя выдавать: черный список (проданные/аукционные на Fragment,
+        # занятые, Invalid). Заполняет main.py до генерации.
+        self.exclude: set[str] = set()
+        # Целевое распределение длин {5: 0.15, 6: 0.30, ...}: генератор не выдает
+        # заметно больше ников одной длины, чем нужно (см. generate).
+        self.length_target: dict[int, float] = {}
+        self._want: Optional[int] = None     # целевая длина текущей попытки (generate)
+        self.heads = sorted(w for w in HEAD_WORDS if len(w) >= 2)
+        self.tails = sorted(w for w in TAIL_WORDS if len(w) >= 2)
         self.patterns: list[tuple[str, float]] = []
         self.set_patterns(patterns or [])
         # Генофонд для эволюции: [(ник, фитнес)] и функция разбиения ника на корни.
@@ -337,16 +385,35 @@ class UsernameGenerator:
 
     def _parent_roots(self) -> list[tuple[str, float]]:
         """Корни родителей с весом родителя: cryptolord (фитнес 80) -> crypto, lord."""
-        roots: dict[str, float] = {}
-        for name, fit in self.gene_pool:
-            for root in self.segmenter(name):
-                if len(root) >= 2:
-                    roots[root] = max(roots.get(root, 0), fit)
-        if not roots:
-            # Генофонд пуст — первое поколение: корни дорогих продаж + редкие словари.
-            avg = sum(w for _, w in self.patterns) / max(len(self.patterns), 1)
-            return list(self.patterns) + [(w, avg) for w in self.rare_words]
+        heads, tails = self._parent_parts()
+        roots = dict(heads)
+        for r, w in tails:
+            roots[r] = max(roots.get(r, 0), w)
         return list(roots.items())
+
+    def _parent_parts(self) -> tuple[list[tuple[str, float]], list[tuple[str, float]]]:
+        """
+        «Головы» и «хвосты» родителей с весом родителя: pay+box -> голова pay, хвост box.
+        Позиции сохраняются при скрещивании: pay+box x neo+bank -> paybank, neobox
+        (а не boxpay). Пустой генофонд -> корни дорогих продаж Fragment как головы и
+        типичные окончания как хвосты. Редкие словари сюда больше не подмешиваются:
+        именно они давали коллапс мод (styx, deus, ymir).
+        """
+        heads: dict[str, float] = {}
+        tails: dict[str, float] = {}
+        for name, fit in self.gene_pool:
+            parts = [r for r in self.segmenter(name) if len(r) >= 2]
+            if len(parts) >= 2:
+                heads[parts[0]] = max(heads.get(parts[0], 0), fit)
+                tails[parts[-1]] = max(tails.get(parts[-1], 0), fit)
+            elif len(parts) == 1 and len(parts[0]) >= 3:
+                heads[parts[0]] = max(heads.get(parts[0], 0), fit)
+        if not heads:
+            heads = {r: w for r, w in self.patterns}
+        if not tails:
+            avg = sum(heads.values()) / max(len(heads), 1)
+            tails = {t: avg for t in self.tails if t in MARKET_SUFFIXES or t in ("up", "me")}
+        return list(heads.items()), list(tails.items())
 
     # --- банальность ---------------------------------------------------
     def set_banality(self, is_banal_root: Callable[[str], bool]) -> None:
@@ -374,9 +441,11 @@ class UsernameGenerator:
     def _root_weight(self, root: str, weight: float) -> float:
         """
         Вес корня: обратная связь из истории проверок x штраф за заезженность
-        (в корпусе или уже > 10 раз в этой пачке — вдвое реже).
+        (в корпусе или уже > 10 раз в этой пачке — вдвое реже) x разнообразие:
+        каждые 5 использований в пачке снижают вес еще на одну «долю» — в партию
+        корень все равно попадет не больше 2 раз, нужны другие корни.
         """
-        weight *= self.root_feedback(root)
+        weight *= self.root_feedback(root) / (1 + self._root_uses[root] / 5)
         if self.is_banal_root(root) or self._root_uses[root] > BANAL_ROOT_LIMIT:
             return weight * BANAL_ROOT_WEIGHT
         return weight
@@ -386,6 +455,38 @@ class UsernameGenerator:
         root = self.rng.choices(names, weights)[0]
         self._root_uses[root] += 1
         return root
+
+    # --- подгонка под целевую длину ----------------------------------------
+    def _head_pool(self, pool: list[tuple[str, float]]) -> list[tuple[str, float]]:
+        """Головы, после которых остается место хотя бы на 2-буквенный хвост."""
+        if not self._want:
+            return pool
+        if self._want <= 6 and self.rng.random() < 0.75:
+            # Коротким никам нужна голова из 3 букв (3+3: sun+way), иначе остаются только
+            # хвосты up/me, а их в партии не больше 3 каждого.
+            # Своих коротких голов мало, а каждый корень в партии — не больше 2 раз,
+            # поэтому добавляем все 3-буквенные определения (с половинным весом).
+            short = dict((r, w) for r, w in pool if len(r) == 3)
+            avg = sum(w for _, w in pool) / max(len(pool), 1)
+            for h in self.heads:
+                if len(h) == 3:
+                    short.setdefault(h, avg / 2)
+            return list(short.items())
+        return [(r, w) for r, w in pool if 3 <= len(r) <= self._want - 2] or pool
+
+    def _tail_for(self, head: str, options: list[str]) -> str:
+        """Хвост, с которым ник получится целевой длины; '' — такого нет."""
+        options = [t for t in options if t != head and not head.endswith(t)]
+        if self._want:
+            options = [t for t in options if len(t) == self._want - len(head)]
+        return self._suffix(options) if options else ""
+
+    def _head_for(self, tail: str, options: list[str]) -> str:
+        """Голова (определение) под целевую длину для готового хвоста."""
+        options = [h for h in options if h != tail and h not in self.banned_prefixes]
+        if self._want:
+            options = [h for h in options if len(h) == self._want - len(tail)]
+        return self.rng.choice(options) if options else ""
 
     def _suffix(self, options: list[str] = MARKET_SUFFIXES) -> str:
         """Суффикс: банальные (bot, box, ai, pay, dev) реже, запрещенные — никогда."""
@@ -399,39 +500,39 @@ class UsernameGenerator:
         return self.rng.choice(options)
 
     def _mutate(self, roots: list[str]) -> list[str]:
-        """Одна случайная мутация: замена корня на слово той же категории, аффикс, перестановка."""
+        """
+        Одна мутация с сохранением ролей: голову меняем на слово-определение той же
+        темы (pay+box -> cash+box), хвост — на типичное окончание (pay+box -> pay+up).
+        Перестановок больше нет: lord+crypto, box+pay не читаются.
+        """
         roots = list(roots)
-        kind = self.rng.random()
-        i = self.rng.randrange(len(roots))
-        if kind < 0.40:
-            cat = self._root_category.get(roots[i])
-            same = self.dictionary.get(cat, []) if cat else []
-            if same:
-                roots[i] = self.rng.choice(same)              # crypto+lord -> crypto+king
-        elif kind < 0.65:
-            roots.append(self._suffix(MARKET_SUFFIXES + RARE_SUFFIXES))   # void -> void+punk
-        elif kind < 0.80:
-            roots.insert(0, self._prefix())                    # bank -> neo+bank
-        elif len(roots) >= 2:
-            roots.reverse()                                    # lord+crypto
+        if len(roots) == 1:
+            return [roots[0], self._suffix(self.tails)]
+        if self.rng.random() < 0.5:
+            cat = self._root_category.get(roots[0])
+            same = [w for w in self.heads if self._root_category.get(w) == cat] or self.heads
+            roots[0] = self.rng.choice(same)
         else:
-            roots[i] = roots[i] + "s" if not roots[i].endswith("s") else roots[i]
+            roots[-1] = self._suffix(self.tails)
         return roots
 
     def evolved(self) -> str:
-        """Один потомок: корень родителя A + корень родителя B (+ мутация)."""
-        pool = self._parent_roots()
-        a, b = self._choose_root(pool), self._choose_root(pool)
-        if a == b:
-            b = self.rng.choice([r for r, _ in pool])
-        if a in self._rare_set and b in self._rare_set:
-            # Два редких корня (lex+ymir) — бессмыслица; второй берем из рыночных корней.
-            b = self._pattern_root()
-        child = [a, b] if a != b else [a]
-        if self.rng.random() < self.MUTATION_RATE or len(child) == 1:
-            child = self._mutate(child)
-        # Не склеиваем слишком много корней: 3+ слова читаются хуже.
-        return "".join(child[:3])
+        """Один потомок: голова родителя A + хвост родителя B (+ мутация)."""
+        heads, tails = self._parent_parts()
+        a = self._choose_root(self._head_pool(heads))
+        parent_tails = [t for t, _ in tails if not (a in self._rare_set and t in self._rare_set)]
+        b = self._tail_for(a, parent_tails) if self.rng.random() > self.MUTATION_RATE else ""
+        if not b:
+            # Мутация хвоста: типичное окончание вместо хвоста родителя (pay+box -> pay+up).
+            b = self._tail_for(a, self.tails)
+        if not b:
+            return ""
+        if self.rng.random() < self.MUTATION_RATE / 2:
+            # Мутация головы: другое определение той же длины и темы (pay+box -> cash+box).
+            cat = self._root_category.get(a)
+            same = [h for h in self.heads if self._root_category.get(h) == cat and len(h) == len(a)]
+            a = self.rng.choice(same) if same else a
+        return a + b
 
     def generate_evolved_names(self, count: int = 200) -> list[Candidate]:
         """Только эволюционные ники: скрещивание и мутация лучших корней генофонда."""
@@ -448,55 +549,61 @@ class UsernameGenerator:
         Корень дорогой продажи + ликвидный аффикс:
         @crypto (153k) -> cryptolord, cryptowave, cryptofund, mycrypto.
         """
-        root = self._pattern_root()
+        root = self._choose_root(self._head_pool(self.patterns))
         roll = self.rng.random()
-        if roll < 0.70:
-            suffix = self._suffix()
-            if root.endswith(suffix):
-                return ""
-            return root + suffix
-        if roll < 0.85:
-            return self._prefix() + root
+        if roll < 0.75:
+            return self._tail_for(root, MARKET_SUFFIXES + ["up", "me"]) and \
+                root + self._tail_for(root, MARKET_SUFFIXES + ["up", "me"])
+        if roll < 0.90:
+            prefixes = [p for p in MARKET_PREFIXES if p not in self.banned_prefixes]
+            head = self._head_for(root, prefixes)
+            return head + root if head else ""
         # Два рыночных корня: bank + chat -> bankchat
-        other = self._pattern_root()
-        return "" if other == root else root + other
+        tail = self._tail_for(root, [r for r, _ in self.patterns])
+        return root + tail if tail else ""
 
     # ------------------------------------------------------------------
     # 1b. Rare — мифология, латынь, Sci-Fi, редкие прилагательные
     # ------------------------------------------------------------------
     def rare(self) -> str:
         """
-        Редкие сочетания, которые сквоттеры не перебирают:
-        aether+lord, void+punk, astral+forge, umbra+wave, nightfenrir.
+        Редкие сочетания, которые сквоттеры не перебирают: редкий корень +
+        типичное окончание (aether+lord, void+punk) или определение + редкий корень
+        (sun+ares, dark+wyrm). Две редкие части подряд не склеиваются.
         """
         if not self.rare_words:
             return ""
-        if "rare_pool" not in self._pools:
-            self._pools["rare_pool"] = self.rare_words
-            # Пара для редкого корня — понятное слово (english / nouns), а не второй
-            # редкий корень: lex+ymir, pax+opal — бессмыслица, фильтр их все равно отсечет.
-            self._pools["rare_mates"] = sorted(set(self.dictionary.get("english", []))
-                                               | set(self.dictionary.get("nouns", [])))
-        a = self._choose_root([(w, 1.0) for w in self._pools["rare_pool"]])
-        roll = self.rng.random()
-        if roll < 0.45:
-            suffix = self._suffix(RARE_SUFFIXES)
-            return "" if a.endswith(suffix) else a + suffix         # aether + lord
-        b = self.rng.choice(self._pools["rare_mates"])
-        if a == b:
-            return ""
-        return a + b if roll < 0.80 else b + a                       # void + punk / night + fenrir
+        pool = [(w, 1.0) for w in self.rare_words if len(w) >= 4]
+        if self.rng.random() < 0.6:
+            if self._want:
+                pool = [(w, f) for w, f in pool if len(w) <= self._want - 2] or pool
+            a = self._choose_root(pool)
+            tail = self._tail_for(a, [t for t in RARE_SUFFIXES + self.tails if t not in self._rare_set])
+            return a + tail if tail else ""
+        if self._want:
+            pool = [(w, f) for w, f in pool if len(w) <= self._want - 3] or pool
+        b = self._choose_root(pool)
+        head = self._head_for(b, [h for h in self.heads if h not in self._rare_set])
+        return head + b if head else ""
 
     # ------------------------------------------------------------------
     # 2. Themed — склейка реальных тематических слов
     # ------------------------------------------------------------------
     def themed(self) -> str:
-        """IT / крипта / финансы + реальное слово: webpay, tokenbank, codehub."""
-        a = self.rng.choice(self.premium)
-        b = self.rng.choice(self.real_words)
-        if a == b:
-            return ""
-        return a + b if self.rng.random() < 0.6 else b + a
+        """
+        IT / крипта / финансы + слово в понятной роли: tokenbank, coinflow, smartcoin.
+        Тематическое слово либо голова (+ типичное окончание), либо хвост (определение + он).
+        """
+        pool = [(w, 1.0) for w in self.premium]
+        a = self.rng.choice(self._head_pool(pool))[0]
+        if self.rng.random() < 0.6:
+            b = self._tail_for(a, self.tails)
+            return a + b if b else ""
+        if self._want:
+            fit = [w for w in self.premium if 3 <= len(w) <= self._want - 3]
+            a = self.rng.choice(fit) if fit else a
+        head = self._head_for(a, self.heads)
+        return head + a if head else ""
 
     # ------------------------------------------------------------------
     # 3. Word — реальное слово целиком
@@ -506,6 +613,12 @@ class UsernameGenerator:
         if "word" not in self._pools:
             self._pools["word"] = [w for w in self.real_words if 5 <= len(w) <= 9]
         candidates = self._pools["word"]
+        if self._want and self._want >= 7 and self.rng.random() < 0.6:
+            # Длинные ники хорошо закрывают склейки, а коротких (5-6) склеек мало —
+            # слова чаще берем короткие.
+            self._want = self.rng.choice((5, 6))
+        if self._want:
+            candidates = [w for w in candidates if len(w) == self._want] or candidates
         return self.rng.choice(candidates) if candidates else ""
 
     # ------------------------------------------------------------------
@@ -600,24 +713,43 @@ class UsernameGenerator:
         weights = [mix[k] for k in kinds]
 
         seen: set[str] = set()
+        lengths: Counter[int] = Counter()
         result: list[Candidate] = []
         attempts, max_attempts = 0, count * 60
         while len(result) < count and attempts < max_attempts:
             attempts += 1
             kind = self.rng.choices(kinds, weights)[0]
+            if self.length_target:
+                # Целевая длина попытки: стратегии подбирают части под нее.
+                lens, shares = zip(*self.length_target.items())
+                self._want = self.rng.choices(lens, shares)[0]
             name = makers[kind]()
             if not name:
                 continue
             name = name.lower()
-            if name in seen or not self._fits(name):
+            if name in seen or name in self.exclude or not self._fits(name):
+                continue
+            if self.length_target and not self._length_ok(len(name), lengths, count):
                 continue
             seen.add(name)
+            lengths[len(name)] += 1
             result.append(Candidate(name, kind))
+        self._want = None
         return result
+
+    def _length_ok(self, length: int, lengths: Counter, count: int) -> bool:
+        """
+        Не даем одной длине забить всю пачку: длины из целевого распределения —
+        до 1.5 x своей доли, прочие — до 10% пачки. Отбор партии (select_batch)
+        потом доводит распределение до цели.
+        """
+        share = self.length_target.get(length, 0.0)
+        limit = 1.5 * share * count if share else 0.10 * count
+        return lengths[length] < max(limit, 3)
 
 
 if __name__ == "__main__":
     # Быстрая проверка: python generator.py
-    gen = UsernameGenerator(seed=42, min_length=5)
+    gen = UsernameGenerator(seed=42, min_length=5, max_length=8)
     for cand in gen.generate(30, UsernameGenerator.SMART_MIX):
         print(f"{cand.kind:12} {cand.username}")
