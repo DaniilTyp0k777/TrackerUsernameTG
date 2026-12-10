@@ -38,13 +38,14 @@ STATUS_STYLE = {
     "Available": "bold green",
     "Fragment": "bold magenta",
     "Taken": "red",
+    "Taken (User)": "red",          # реальный конкурент
+    "Taken (Channel)": "yellow",    # висит на канале/группе
     "Invalid": "dim yellow",
     "Error": "bold yellow",
 }
 GOLD = "bold gold1"          # ник дороже cfg.gold_threshold (по умолчанию 50 TON)
 MAX_LENGTH = 32              # предел Telegram
 WORD_SHARE = 0.2             # одиночные словарные слова почти всегда заняты — не больше 20% топа
-POOL_MIN_SCORE = 60          # с какого балла ник попадает в генофонд
 
 
 @dataclass
@@ -165,20 +166,6 @@ def ask_params() -> RunParams:
 # ---------------------------------------------------------------------------
 # Генерация, анализ, отбор
 # ---------------------------------------------------------------------------
-def seed_gene_pool(pool: GenePool, db: FragmentDB, analyzer: Analyzer) -> None:
-    """Первый запуск: генофонд = дорогие проданные ники из словарных корней."""
-    if pool.count():
-        return
-    sold = db.sold().nlargest(300, "price_ton")
-    rows = []
-    for name, price in zip(sold["username"], sold["price_ton"]):
-        roots, cov = analyzer.segment(re.sub(r"[^a-z]", "", name))
-        if cov == 1.0 and len(name) >= MIN_LENGTH:
-            a = analyzer.analyze(name)
-            rows.append((name, a.score, float(price), None))
-    pool.add_many(rows[:80], source="fragment")
-
-
 def build_rows(params: RunParams, cfg: Config, db: FragmentDB,
                analyzer: Analyzer, pool: GenePool) -> list[Row]:
     gen = UsernameGenerator(
@@ -188,11 +175,19 @@ def build_rows(params: RunParams, cfg: Config, db: FragmentDB,
         max_length=params.max_len,
         patterns=db.get_top_patterns().root_weights(),
     )
-    gen.set_gene_pool(pool.top(60),
+    parents = pool.top(60)
+    # Пустой генофонд -> эволюция стартует с корней дорогих продаж + редких словарей.
+    gen.set_gene_pool(parents,
                       segmenter=lambda n: analyzer.segment(re.sub(r"[^a-z]", "", n))[0])
+    analyzer.set_corpus([name for name, _ in parents])
+    gen.set_banality(analyzer.is_banal_root)
 
-    with console.status(f"Генерирую {params.count} ников (эволюция генофонда из {pool.count()} особей)..."):
+    with console.status(f"Генерирую {params.count} ников (генофонд: {pool.count()} особей)..."):
         candidates = gen.generate(params.count, UsernameGenerator.EVOLVED_MIX)
+
+    # Частота корней с учетом свежей пачки: если генератор 30 раз выдал meta+X,
+    # корень meta заезжен и такие ники получают штраф.
+    analyzer.set_corpus([name for name, _ in parents] + [c.username for c in candidates])
 
     known = set(db.dataframe()["username"])      # уже проданы / на аукционе
     rows: list[Row] = []
@@ -285,12 +280,15 @@ def render_table(rows: list[Row], current: int, status_line: str, threshold: flo
                       status, analysis_text(r), style=STATUS_STYLE.get(r.status, ""))
 
     done = sum(r.status not in ("Pending", "Checking") for r in rows)
-    counts = {s: sum(r.status == s for r in rows) for s in ("Available", "Fragment", "Taken")}
+    counts = {s: sum(r.status == s for r in rows)
+              for s in ("Available", "Fragment", "Taken", "Taken (User)", "Taken (Channel)")}
     footer = Text.assemble(
         (f"Проверено {done}/{len(rows)}  ", "bold"),
         (f"свободно {counts['Available']}  ", "green"),
         (f"Fragment {counts['Fragment']}  ", "magenta"),
-        (f"занято {counts['Taken']}   ", "red"),
+        (f"юзеры {counts['Taken (User)']}  ", "red"),
+        (f"каналы {counts['Taken (Channel)']}  ", "yellow"),
+        (f"прочее {counts['Taken']}   ", "red"),
         (status_line, "cyan"),
     )
     return Group(table, footer)
@@ -383,10 +381,13 @@ def show_summary(rows: list[Row], threshold: float) -> None:
 
 
 def update_gene_pool(pool: GenePool, rows: list[Row], dry_run: bool) -> int:
-    """Лучшие ники запуска (и все свободные) пополняют генофонд следующего поколения."""
-    keep = [(r.username, r.score, r.value, None if dry_run else r.status)
-            for r in rows if r.score >= POOL_MIN_SCORE or r.status == "Available"]
-    return pool.add_many(keep)
+    """
+    Пополняет генофонд проверенными никами. GenePool.qualifies() пропускает только
+    Available и Taken (Channel) со скором > 90. В dry-run статусов нет — пул не меняется.
+    """
+    if dry_run:
+        return 0
+    return pool.add_many([(r.username, r.score, r.value, r.status) for r in rows])
 
 
 # ---------------------------------------------------------------------------
@@ -409,7 +410,9 @@ def main() -> None:
         console.print(f"[dim]Fragment: {db.ensure_data(cfg.fragment_data_dir)}[/]")
         valuator = Valuator(db)
         analyzer = Analyzer(db, valuator)
-        seed_gene_pool(pool, db, analyzer)
+        removed = pool.prune()     # записи старых версий (непроверенные, заняты юзерами)
+        if removed:
+            console.print(f"[dim]Генофонд: убрано {removed} непроверенных/занятых юзерами ников[/]")
 
         rows = build_rows(params, cfg, db, analyzer, pool)
         if not rows:
@@ -430,7 +433,8 @@ def main() -> None:
 
         added = update_gene_pool(pool, rows, params.dry_run)
         path = save_results(rows, cfg.results_dir)
-        console.print(f"Генофонд: +{added} (всего {pool.count()})  ·  результаты: [bold]{path}[/]")
+        pool_note = "dry-run, без изменений" if params.dry_run else f"+{added}"
+        console.print(f"Генофонд: {pool_note} (всего {pool.count()})  ·  результаты: [bold]{path}[/]")
     except KeyboardInterrupt:
         console.print("\n[yellow]Прервано.[/]")
     finally:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Iterable
 
 # Встроенные базовые списки. Специально без мусора и очень длинных слов:
 # из них потом собираются портманто, аффиксы и лит-спик.
@@ -121,6 +122,30 @@ BASE_WORDS: dict[str, list[str]] = {
 
 # Тематики, которые на Fragment стоят дороже остальных (IT / крипта / финансы).
 PREMIUM_CATEGORIES = ("it", "crypto", "finance")
+
+# Редкие тематики из dictionaries/*.txt: сквоттеры их почти не перебирают,
+# поэтому шанс найти свободный красивый ник (aetherlord, voidpunk) выше.
+RARE_CATEGORIES = ("mythology", "adjectives", "latin", "scifi")
+
+# «Банальные» суффиксы: X + bot / box / ai / pay / dev сквоттеры давно перебрали.
+BANAL_SUFFIXES = ("bot", "box", "ai", "pay", "dev")
+# Корень, который встречается в корпусе чаще этого числа раз, считается заезженным.
+BANAL_ROOT_LIMIT = 10
+
+
+def root_frequency(roots: Iterable[str], corpus: Iterable[str]) -> dict[str, int]:
+    """
+    Сколько раз каждый корень встречается в корпусе (словари + продажи Fragment +
+    генофонд) в начале или в конце слова: crypto -> cryptofund, cryptodev, ...
+    Частые корни (> BANAL_ROOT_LIMIT) — предсказуемые, их перебирают сквоттеры.
+    """
+    words = list(corpus)
+    counts: dict[str, int] = {}
+    for root in set(roots):
+        if len(root) < 3:
+            continue
+        counts[root] = sum(1 for w in words if w.startswith(root) or w.endswith(root))
+    return counts
 
 
 def words_by_category(dictionary: dict[str, list[str]], categories: tuple[str, ...]) -> set[str]:

@@ -1,7 +1,14 @@
 """
 checker.py — безопасная проверка доступности юзернеймов.
 
-Главное правило: НЕ спамить account.CheckUsernameRequest, иначе FloodWait и бан.
+Проверка идет через contacts.ResolveUsernameRequest: он показывает не только
+«занят / свободен», но и КЕМ занят ник — юзером/ботом (Taken (User), реальный
+конкурент) или каналом/группой (Taken (Channel)). Для ников, которые никому не
+назначены, делается одна подтверждающая проверка account.CheckUsernameRequest
+(резерв Telegram и лоты Fragment тоже «не назначены», но занять их нельзя).
+
+Главное правило: НЕ спамить запросами, иначе FloodWait и бан. ResolveUsername
+лимитируется Telegram строже, чем CheckUsername, поэтому паузы не уменьшай.
 Что для этого сделано:
 
   * Кэш SQLite: ник, проверенный сегодня, повторно не проверяется.
@@ -35,6 +42,7 @@ from urllib.parse import unquote, urlparse
 import aiohttp
 from aiohttp_socks import ProxyConnector
 from telethon import TelegramClient, errors, functions
+from telethon.tl import types
 
 from config import Config
 
@@ -42,11 +50,17 @@ from config import Config
 TELEGRAM_MIN_LEN = 5
 
 
+class NetworkFailure(Exception):
+    """Сеть/прокси не ответили после нескольких попыток переподключения."""
+
+
 class Status(str, Enum):
     PENDING = "Pending"
     CHECKING = "Checking"
     AVAILABLE = "Available"   # свободен — можно занять прямо сейчас
-    TAKEN = "Taken"           # занят (или продан на Fragment)
+    TAKEN = "Taken"           # занят (резерв Telegram или продан на Fragment)
+    TAKEN_USER = "Taken (User)"        # ник у юзера или бота — реальный конкурент
+    TAKEN_CHANNEL = "Taken (Channel)"  # ник висит на канале или группе
     FRAGMENT = "Fragment"     # выставлен на Fragment (аукцион / продажа)
     INVALID = "Invalid"       # недопустим или зарезервирован Telegram
     ERROR = "Error"
@@ -400,15 +414,21 @@ class UsernameChecker:
     def _schedule_delay(self, slot: AccountSlot) -> None:
         slot.next_allowed = time.monotonic() + random.uniform(self.cfg.delay_min, self.cfg.delay_max)
 
-    async def _check_telegram(self, username: str) -> CheckResult:
+    async def _rpc(self, username: str, request):
+        """
+        Выполняет запрос к Telegram с паузами между запросами, FloodWait и сменой
+        прокси при сетевых ошибках. Ошибки RPC (UsernameNotOccupied и т.п.)
+        пробрасываются вызывающему; сетевой отказ после 3 попыток -> NetworkFailure.
+        """
         network_errors = 0
         while True:
             slot = await self._acquire_slot()
             self.on_status(f"[{slot.name}] проверяю @{username}")
             try:
                 slot.requests += 1
-                free = await slot.client(functions.account.CheckUsernameRequest(username=username))
+                result = await slot.client(request)
                 self._schedule_delay(slot)
+                return result
             except errors.FloodWaitError as exc:
                 # Не падаем: этот аккаунт засыпает, запрос повторится
                 # (на другом аккаунте, если он есть, или на этом после паузы).
@@ -416,32 +436,83 @@ class UsernameChecker:
                 slot.next_allowed = time.monotonic() + wait
                 self.on_status(f"[{slot.name}] FloodWait: сплю {wait} с")
                 continue
-            except errors.UsernameInvalidError:
+            except errors.RPCError:
                 self._schedule_delay(slot)
-                return CheckResult(username, Status.INVALID, "недопустим или зарезервирован")
-            except errors.RPCError as exc:
-                self._schedule_delay(slot)
-                # USERNAME_PURCHASE_AVAILABLE — ник продается на Fragment.
-                if "PURCHASE_AVAILABLE" in (exc.message or ""):
-                    return await self._fragment_result(username, default_taken=False)
-                return CheckResult(username, Status.ERROR, exc.message or type(exc).__name__)
+                raise
             except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
                 # Сетевая проблема (часто — умер прокси): переподключаемся через следующий.
                 network_errors += 1
                 if network_errors > 3:
-                    return CheckResult(username, Status.ERROR, f"сеть: {exc}")
+                    raise NetworkFailure(f"сеть: {exc}") from exc
                 self.on_status(f"[{slot.name}] ошибка сети, меняю прокси")
                 try:
                     await slot.reconnect()
                 except RuntimeError as rexc:
-                    return CheckResult(username, Status.ERROR, str(rexc))
-                continue
+                    raise NetworkFailure(str(rexc)) from rexc
 
-            if free:
-                return CheckResult(username, Status.AVAILABLE, "свободен")
-            if self.fragment_enabled:
-                return await self._fragment_result(username, default_taken=True)
-            return CheckResult(username, Status.TAKEN)
+    @staticmethod
+    def _owner_kind(resolved) -> str:
+        """Кто владеет ником: User / Bot / Channel / Group (по ответу ResolveUsername)."""
+        peer = resolved.peer
+        if isinstance(peer, types.PeerUser):
+            user = next((u for u in resolved.users if u.id == peer.user_id), None)
+            return "Bot" if user is not None and getattr(user, "bot", False) else "User"
+        if isinstance(peer, types.PeerChannel):
+            chat = next((c for c in resolved.chats if c.id == peer.channel_id), None)
+            return "Group" if chat is not None and getattr(chat, "megagroup", False) else "Channel"
+        return "Group"   # PeerChat — обычная группа
+
+    async def _check_telegram(self, username: str) -> CheckResult:
+        """
+        contacts.ResolveUsernameRequest показывает, КТО держит ник:
+          * UsernameNotOccupied -> ник никому не назначен (дальше подтверждаем, что
+            его можно занять: он может быть в резерве или продаваться на Fragment);
+          * User / Bot          -> Taken (User): ник у живого конкурента;
+          * Channel / Group     -> Taken (Channel): ник висит на канале или группе.
+        """
+        try:
+            resolved = await self._rpc(username, functions.contacts.ResolveUsernameRequest(username=username))
+        except errors.UsernameNotOccupiedError:
+            return await self._confirm_free(username)
+        except errors.UsernameInvalidError:
+            return CheckResult(username, Status.INVALID, "недопустим или зарезервирован")
+        except errors.RPCError as exc:
+            if "PURCHASE_AVAILABLE" in (exc.message or ""):
+                return await self._fragment_result(username, default_taken=False)
+            return CheckResult(username, Status.ERROR, exc.message or type(exc).__name__)
+        except NetworkFailure as exc:
+            return CheckResult(username, Status.ERROR, str(exc))
+
+        owner = self._owner_kind(resolved)
+        status = Status.TAKEN_USER if owner in ("User", "Bot") else Status.TAKEN_CHANNEL
+        labels = {"User": "юзер", "Bot": "бот", "Channel": "канал", "Group": "группа"}
+        if self.fragment_enabled:
+            # Владелец мог выставить ник на продажу — тогда он покупаемый.
+            return await self._fragment_result(username, default_taken=True,
+                                               taken_status=status, owner=labels[owner])
+        return CheckResult(username, status, labels[owner])
+
+    async def _confirm_free(self, username: str) -> CheckResult:
+        """
+        Ник не назначен ни юзеру, ни каналу. Одна проверка CheckUsername отличает
+        «можно занять» от резерва Telegram и лота на Fragment (PURCHASE_AVAILABLE).
+        Таких ников мало, так что лишний запрос почти не добавляет нагрузки.
+        """
+        try:
+            free = await self._rpc(username, functions.account.CheckUsernameRequest(username=username))
+        except errors.UsernameInvalidError:
+            return CheckResult(username, Status.INVALID, "недопустим или зарезервирован")
+        except errors.RPCError as exc:
+            if "PURCHASE_AVAILABLE" in (exc.message or ""):
+                return await self._fragment_result(username, default_taken=False)
+            return CheckResult(username, Status.ERROR, exc.message or type(exc).__name__)
+        except NetworkFailure as exc:
+            return CheckResult(username, Status.ERROR, str(exc))
+        if free:
+            return CheckResult(username, Status.AVAILABLE, "свободен")
+        if self.fragment_enabled:
+            return await self._fragment_result(username, default_taken=True)
+        return CheckResult(username, Status.TAKEN, "в резерве")
 
     # --- Fragment ----------------------------------------------------
     async def _check_short(self, username: str) -> CheckResult:
@@ -450,16 +521,18 @@ class UsernameChecker:
             return CheckResult(username, Status.INVALID, "короче 5 символов: только через Fragment")
         return await self._fragment_result(username, default_taken=True)
 
-    async def _fragment_result(self, username: str, default_taken: bool) -> CheckResult:
+    async def _fragment_result(self, username: str, default_taken: bool,
+                               taken_status: Status = Status.TAKEN, owner: str = "") -> CheckResult:
+        prefix = f"{owner}, " if owner else ""
         if not self.fragment_enabled:
-            status = Status.TAKEN if default_taken else Status.FRAGMENT
-            return CheckResult(username, status, "продается на Fragment" if not default_taken else "")
+            status = taken_status if default_taken else Status.FRAGMENT
+            return CheckResult(username, status, owner or ("продается на Fragment" if not default_taken else ""))
         self.on_status(f"Fragment: @{username}")
         try:
             info = await self.fragment.lookup(username)
         except Exception as exc:  # noqa: BLE001 — Fragment опционален, не роняем проверку
-            status = Status.TAKEN if default_taken else Status.FRAGMENT
-            return CheckResult(username, status, f"Fragment недоступен: {type(exc).__name__}")
+            status = taken_status if default_taken else Status.FRAGMENT
+            return CheckResult(username, status, f"{prefix}Fragment недоступен: {type(exc).__name__}")
         if info.is_buyable:
-            return CheckResult(username, Status.FRAGMENT, info.describe())
-        return CheckResult(username, Status.TAKEN, f"Fragment: {info.describe()}")
+            return CheckResult(username, Status.FRAGMENT, prefix + info.describe())
+        return CheckResult(username, taken_status, f"{prefix}Fragment: {info.describe()}")

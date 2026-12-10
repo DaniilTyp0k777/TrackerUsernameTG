@@ -5,6 +5,8 @@ generator.py — генерация ликвидных юзернеймов дл
   * evolved     — эволюция: лучшие ники прошлых запусков (таблица gene_pool в SQLite)
                   разбиваются на корни, скрещиваются (crypto|lord x web|pay -> cryptopay)
                   и мутируют (замена корня словом той же темы, аффикс, перестановка);
+  * rare        — редкие словари (dictionaries/mythology, latin, scifi, adjectives):
+                  aether+lord, void+punk, astral+forge — такие сквоттеры не перебирают;
   * market      — «как то, что уже продалось» на Fragment: корень дорогой продажи
                   (@crypto за 153k) + ликвидный суффикс/префикс -> cryptolord,
                   cryptowave, cryptofund, mycrypto;
@@ -19,6 +21,11 @@ generator.py — генерация ликвидных юзернеймов дл
 Бессмысленные слоги (vyna, zexor) и лит-спик коротких слов убраны:
 на Fragment такие ники не продаются.
 
+Против предсказуемости (metabot, dogebox — их давно заняли сквоттеры):
+  * банальные суффиксы (bot, box, ai, pay, dev) выбираются в 7 раз реже;
+  * заезженный корень (встречается в корпусе > 10 раз или уже > 10 раз в этой
+    пачке) выбирается вдвое реже. Сам штраф к скору считает analyzer.py.
+
 Ограничения Telegram, которые учитывает генератор:
   * только a-z, 0-9 и "_", первый символ — обязательно буква
     (поэтому "elite -> 3lit3" недопустимо, генератор сделает "el1t3");
@@ -32,13 +39,14 @@ import math
 import random
 import re
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from wordlists import PREMIUM_CATEGORIES, flatten, load_dictionary, words_by_category
+from wordlists import (BANAL_ROOT_LIMIT, BANAL_SUFFIXES, PREMIUM_CATEGORIES, RARE_CATEGORIES,
+                       flatten, load_dictionary, words_by_category)
 
 # ---------------------------------------------------------------------------
 # Константы
@@ -60,6 +68,16 @@ MARKET_SUFFIXES = [
 ]
 MARKET_PREFIXES = ["my", "the", "get", "go", "pro", "top", "best", "real", "meta",
                    "super", "mega", "smart", "easy", "fast", "open", "web", "ton"]
+# Банальные суффиксы (bot, box, ai, pay, dev) берем в 7 раз реже остальных:
+# X + bot сквоттеры уже перебрали, а analyzer все равно снимет за них 25 баллов.
+BANAL_SUFFIX_WEIGHT = 0.15
+# Корень, заезженный в корпусе или уже использованный > 10 раз в этой пачке,
+# выбирается вдвое реже — генератор сам уходит к более редким сочетаниям.
+BANAL_ROOT_WEIGHT = 0.5
+
+# Суффиксы для редких ников: aether+lord, void+punk, astral+forge.
+RARE_SUFFIXES = ["lord", "punk", "forge", "core", "born", "rune", "wing", "fall", "gate",
+                 "craft", "shade", "flux", "verse", "wave", "rift", "lore", "mark", "smith"]
 
 # Лит-спик: только «читаемые» замены. g->9, b->8 и т.п. не используем — их хуже читают.
 LEET = {"a": "4", "e": "3", "i": "1", "o": "0", "s": "5", "t": "7"}
@@ -72,6 +90,8 @@ VALID_RE = re.compile(r"^[a-z][a-z0-9_]*[a-z0-9]$")
 # их не принимает, а 4-символьные бывают только коллекционными на Fragment).
 MIN_LENGTH = 5
 MAX_LEN = 32
+# Ник, занятый каналом, попадает в генофонд только при скоре выше этого порога.
+CHANNEL_MIN_SCORE = 90
 
 
 @dataclass(frozen=True)
@@ -79,7 +99,7 @@ class Candidate:
     """Сгенерированный ник и стратегия, которой он получен."""
 
     username: str
-    kind: str  # evolved | market | themed | word | portmanteau | affix | leet
+    kind: str  # evolved | rare | market | themed | word | portmanteau | affix | leet
 
 
 def is_valid_username(name: str) -> bool:
@@ -96,9 +116,10 @@ def is_valid_username(name: str) -> bool:
 # ---------------------------------------------------------------------------
 class GenePool:
     """
-    Хранит лучшие ники прошлых запусков. Каждый запуск добавляет сюда свой топ,
-    и эволюционный генератор скрещивает именно эти ники — от запуска к запуску
-    пул становится «умнее». Свободные (Available) ники получают бонус к фитнесу.
+    Хранит проверенные хорошие ники прошлых запусков: свободные (Available) и
+    высокоскоровые ники, занятые каналами (см. qualifies). Эволюционный генератор
+    скрещивает именно их — от запуска к запуску пул становится «умнее».
+    Свободные ники получают бонус к фитнесу.
     """
 
     def __init__(self, db_path: str | Path = "data/cache.sqlite3") -> None:
@@ -132,11 +153,40 @@ class GenePool:
         row = self.conn.execute("SELECT MAX(generation) FROM gene_pool").fetchone()
         return (row[0] or 0) + 1
 
+    @staticmethod
+    def qualifies(score: float, status: Optional[str]) -> bool:
+        """
+        В генофонд попадают ТОЛЬКО:
+          * свободные ники (Available) — их корни реально работают;
+          * ники со скором > 90, занятые каналом/группой (Taken (Channel)) —
+            корень хороший, просто ник висит на канале мертвым грузом.
+        Ники юзеров, непроверенные (dry-run) и прочие — нет.
+        """
+        return status == "Available" or (status == "Taken (Channel)" and score > CHANNEL_MIN_SCORE)
+
+    def prune(self) -> int:
+        """Убирает из пула записи, которые не проходят qualifies() (например, из старых версий)."""
+        rows = self.conn.execute("SELECT username, score, status FROM gene_pool").fetchall()
+        bad = [(u,) for u, s, st in rows if not self.qualifies(s, st)]
+        self.conn.executemany("DELETE FROM gene_pool WHERE username = ?", bad)
+        self.conn.commit()
+        return len(bad)
+
     def add_many(self, rows: list[tuple[str, int, float, Optional[str]]], source: str = "generated") -> int:
-        """rows: (username, score, value_ton, status). Лучший результат по нику сохраняется."""
+        """
+        rows: (username, score, value_ton, status). Сохраняет только подходящие
+        (qualifies); ник, который перестал подходить (например, его заняли), удаляется.
+        Возвращает число сохраненных.
+        """
         gen = self.next_generation()
         now = datetime.now().isoformat(timespec="seconds")
+        saved = 0
         for name, score, value, status in rows:
+            if not self.qualifies(score, status):
+                if status is not None:
+                    self.conn.execute("DELETE FROM gene_pool WHERE username = ?", (name,))
+                continue
+            saved += 1
             self.conn.execute(
                 """
                 INSERT INTO gene_pool (username, score, value_ton, status, source, generation, added_at)
@@ -144,12 +194,12 @@ class GenePool:
                 ON CONFLICT(username) DO UPDATE SET
                     score = MAX(score, excluded.score),
                     value_ton = MAX(value_ton, excluded.value_ton),
-                    status = COALESCE(excluded.status, status)
+                    status = excluded.status
                 """,
                 (name, int(score), float(value), status, source, gen, now),
             )
         self.conn.commit()
-        return len(rows)
+        return saved
 
     def top(self, n: int = 60) -> list[tuple[str, float]]:
         """[(ник, фитнес)] — лучшие особи для скрещивания."""
@@ -170,8 +220,8 @@ class UsernameGenerator:
     DEFAULT_MIX = {"portmanteau": 0.40, "themed": 0.25, "affix": 0.20, "leet": 0.15}
     # Smart Generate — только ликвидные стратегии:
     SMART_MIX = {"market": 0.55, "themed": 0.25, "word": 0.10, "portmanteau": 0.10}
-    # Интерактивный режим: эволюция генофонда + рыночные стратегии.
-    EVOLVED_MIX = {"evolved": 0.45, "market": 0.30, "themed": 0.15, "word": 0.05, "portmanteau": 0.05}
+    # Интерактивный режим: эволюция генофонда + редкие словари + немного рыночных стратегий.
+    EVOLVED_MIX = {"evolved": 0.35, "rare": 0.35, "market": 0.15, "themed": 0.10, "word": 0.05}
 
     # Вероятность мутации потомка при скрещивании.
     MUTATION_RATE = 0.35
@@ -199,6 +249,12 @@ class UsernameGenerator:
         self.premium = sorted(w for w in words_by_category(self.dictionary, PREMIUM_CATEGORIES)
                               if len(w) >= 3)
         self.real_words = sorted(set(self.premium) | set(self.dictionary.get("nouns", [])))
+        # Редкие словари (мифология, латынь, Sci-Fi, прилагательные) из dictionaries/*.txt.
+        self.rare_words = sorted(w for w in words_by_category(self.dictionary, RARE_CATEGORIES)
+                                 if len(w) >= 3)
+        # Учет банальности: внешняя проверка (analyzer.is_banal_root) + счетчик этой пачки.
+        self.is_banal_root: Callable[[str], bool] = lambda _root: False
+        self._root_uses: Counter[str] = Counter()
         self.patterns: list[tuple[str, float]] = []
         self.set_patterns(patterns or [])
         # Генофонд для эволюции: [(ник, фитнес)] и функция разбиения ника на корни.
@@ -279,9 +335,32 @@ class UsernameGenerator:
                 if len(root) >= 2:
                     roots[root] = max(roots.get(root, 0), fit)
         if not roots:
-            # Генофонд пуст — первое поколение берет корни дорогих продаж.
-            return list(self.patterns)
+            # Генофонд пуст — первое поколение: корни дорогих продаж + редкие словари.
+            avg = sum(w for _, w in self.patterns) / max(len(self.patterns), 1)
+            return list(self.patterns) + [(w, avg) for w in self.rare_words]
         return list(roots.items())
+
+    # --- банальность ---------------------------------------------------
+    def set_banality(self, is_banal_root: Callable[[str], bool]) -> None:
+        """Проверка «корень заезжен» (например, analyzer.Analyzer.is_banal_root)."""
+        self.is_banal_root = is_banal_root
+
+    def _root_weight(self, root: str, weight: float) -> float:
+        """Заезженный корень (в корпусе или уже > 10 раз в этой пачке) — вдвое реже."""
+        if self.is_banal_root(root) or self._root_uses[root] > BANAL_ROOT_LIMIT:
+            return weight * BANAL_ROOT_WEIGHT
+        return weight
+
+    def _choose_root(self, pool: list[tuple[str, float]]) -> str:
+        names, weights = zip(*((r, self._root_weight(r, w)) for r, w in pool))
+        root = self.rng.choices(names, weights)[0]
+        self._root_uses[root] += 1
+        return root
+
+    def _suffix(self, options: list[str] = MARKET_SUFFIXES) -> str:
+        """Суффикс с пониженным весом банальных (bot, box, ai, pay, dev)."""
+        weights = [BANAL_SUFFIX_WEIGHT if s in BANAL_SUFFIXES else 1.0 for s in options]
+        return self.rng.choices(options, weights)[0]
 
     def _mutate(self, roots: list[str]) -> list[str]:
         """Одна случайная мутация: замена корня на слово той же категории, аффикс, перестановка."""
@@ -294,7 +373,7 @@ class UsernameGenerator:
             if same:
                 roots[i] = self.rng.choice(same)              # crypto+lord -> crypto+king
         elif kind < 0.65:
-            roots.append(self.rng.choice(MARKET_SUFFIXES))     # web+pay -> web+pay+hub
+            roots.append(self._suffix(MARKET_SUFFIXES + RARE_SUFFIXES))   # void -> void+punk
         elif kind < 0.80:
             roots.insert(0, self.rng.choice(MARKET_PREFIXES))  # bank -> my+bank
         elif len(roots) >= 2:
@@ -306,10 +385,9 @@ class UsernameGenerator:
     def evolved(self) -> str:
         """Один потомок: корень родителя A + корень родителя B (+ мутация)."""
         pool = self._parent_roots()
-        names, weights = zip(*pool)
-        a, b = self.rng.choices(names, weights, k=2)
+        a, b = self._choose_root(pool), self._choose_root(pool)
         if a == b:
-            b = self.rng.choice(names)
+            b = self.rng.choice([r for r, _ in pool])
         child = [a, b] if a != b else [a]
         if self.rng.random() < self.MUTATION_RATE or len(child) == 1:
             child = self._mutate(child)
@@ -324,8 +402,7 @@ class UsernameGenerator:
     # 1. Market — по образцу дорогих продаж Fragment
     # ------------------------------------------------------------------
     def _pattern_root(self) -> str:
-        roots, weights = zip(*self.patterns)
-        return self.rng.choices(roots, weights)[0]
+        return self._choose_root(self.patterns)
 
     def market(self) -> str:
         """
@@ -335,7 +412,7 @@ class UsernameGenerator:
         root = self._pattern_root()
         roll = self.rng.random()
         if roll < 0.70:
-            suffix = self.rng.choice(MARKET_SUFFIXES)
+            suffix = self._suffix()
             if root.endswith(suffix):
                 return ""
             return root + suffix
@@ -344,6 +421,29 @@ class UsernameGenerator:
         # Два рыночных корня: bank + chat -> bankchat
         other = self._pattern_root()
         return "" if other == root else root + other
+
+    # ------------------------------------------------------------------
+    # 1b. Rare — мифология, латынь, Sci-Fi, редкие прилагательные
+    # ------------------------------------------------------------------
+    def rare(self) -> str:
+        """
+        Редкие сочетания, которые сквоттеры не перебирают:
+        aether+lord, void+punk, astral+forge, umbra+wave, nightfenrir.
+        """
+        if not self.rare_words:
+            return ""
+        if "rare_pool" not in self._pools:
+            self._pools["rare_pool"] = self.rare_words
+            self._pools["rare_mates"] = sorted(set(self.rare_words) | set(self.dictionary.get("english", [])))
+        a = self._choose_root([(w, 1.0) for w in self._pools["rare_pool"]])
+        roll = self.rng.random()
+        if roll < 0.45:
+            suffix = self._suffix(RARE_SUFFIXES)
+            return "" if a.endswith(suffix) else a + suffix         # aether + lord
+        b = self.rng.choice(self._pools["rare_mates"])
+        if a == b:
+            return ""
+        return a + b if roll < 0.80 else b + a                       # void + punk / night + fenrir
 
     # ------------------------------------------------------------------
     # 2. Themed — склейка реальных тематических слов
@@ -450,6 +550,7 @@ class UsernameGenerator:
             "affix": self.with_affix,
             "leet": self.leet,
             "evolved": self.evolved,
+            "rare": self.rare,
         }
         kinds = [k for k in mix if k in makers and mix[k] > 0]
         if not kinds:
