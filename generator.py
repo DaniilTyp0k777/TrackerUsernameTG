@@ -2,6 +2,9 @@
 generator.py — генерация ликвидных юзернеймов для Telegram.
 
 Стратегии:
+  * evolved     — эволюция: лучшие ники прошлых запусков (таблица gene_pool в SQLite)
+                  разбиваются на корни, скрещиваются (crypto|lord x web|pay -> cryptopay)
+                  и мутируют (замена корня словом той же темы, аффикс, перестановка);
   * market      — «как то, что уже продалось» на Fragment: корень дорогой продажи
                   (@crypto за 153k) + ликвидный суффикс/префикс -> cryptolord,
                   cryptowave, cryptofund, mycrypto;
@@ -20,16 +23,20 @@ generator.py — генерация ликвидных юзернеймов дл
   * только a-z, 0-9 и "_", первый символ — обязательно буква
     (поэтому "elite -> 3lit3" недопустимо, генератор сделает "el1t3");
   * обычный юзернейм — от 5 символов; 4-символьные существуют только как
-    коллекционные на Fragment;
+    коллекционные на Fragment, поэтому MIN_LENGTH = 5 жестко;
   * нельзя "__" подряд и "_" в конце.
 """
 from __future__ import annotations
 
+import math
 import random
 import re
+import sqlite3
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from typing import Callable, Optional
 
 from wordlists import PREMIUM_CATEGORIES, flatten, load_dictionary, words_by_category
 
@@ -61,7 +68,10 @@ LEET_MIN_WORD = 7
 
 # Валидный юзернейм Telegram: буква в начале, затем a-z/0-9/_, без "_" в конце.
 VALID_RE = re.compile(r"^[a-z][a-z0-9_]*[a-z0-9]$")
-MIN_LEN, MAX_LEN = 4, 32
+# Жесткий минимум: ники короче 5 символов не генерируются (обычный Telegram
+# их не принимает, а 4-символьные бывают только коллекционными на Fragment).
+MIN_LENGTH = 5
+MAX_LEN = 32
 
 
 @dataclass(frozen=True)
@@ -69,16 +79,87 @@ class Candidate:
     """Сгенерированный ник и стратегия, которой он получен."""
 
     username: str
-    kind: str  # market | themed | word | portmanteau | affix | leet
+    kind: str  # evolved | market | themed | word | portmanteau | affix | leet
 
 
 def is_valid_username(name: str) -> bool:
     """Проверка синтаксиса по правилам Telegram (без запросов в сеть)."""
     return (
-        MIN_LEN <= len(name) <= MAX_LEN
+        MIN_LENGTH <= len(name) <= MAX_LEN
         and VALID_RE.match(name) is not None
         and "__" not in name
     )
+
+
+# ---------------------------------------------------------------------------
+# Генофонд: накопленные хорошие ники (SQLite, таблица gene_pool)
+# ---------------------------------------------------------------------------
+class GenePool:
+    """
+    Хранит лучшие ники прошлых запусков. Каждый запуск добавляет сюда свой топ,
+    и эволюционный генератор скрещивает именно эти ники — от запуска к запуску
+    пул становится «умнее». Свободные (Available) ники получают бонус к фитнесу.
+    """
+
+    def __init__(self, db_path: str | Path = "data/cache.sqlite3") -> None:
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(db_path))
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS gene_pool (
+                username   TEXT PRIMARY KEY,
+                score      INTEGER NOT NULL,      -- балл analyzer.py, 0-100
+                value_ton  REAL NOT NULL,         -- оценка стоимости
+                status     TEXT,                  -- Available / Taken / ... или NULL (dry-run)
+                source     TEXT,                  -- fragment | generated
+                generation INTEGER NOT NULL,      -- номер запуска, в котором ник попал в пул
+                added_at   TEXT NOT NULL
+            )
+            """
+        )
+        self.conn.commit()
+
+    @staticmethod
+    def fitness(score: float, value_ton: float, status: Optional[str]) -> float:
+        """Пригодность особи: балл + логарифм цены + бонус за свободный ник."""
+        bonus = 15 if status == "Available" else 0
+        return score + 10 * math.log10(max(value_ton, 0) + 1) + bonus
+
+    def count(self) -> int:
+        return self.conn.execute("SELECT COUNT(*) FROM gene_pool").fetchone()[0]
+
+    def next_generation(self) -> int:
+        row = self.conn.execute("SELECT MAX(generation) FROM gene_pool").fetchone()
+        return (row[0] or 0) + 1
+
+    def add_many(self, rows: list[tuple[str, int, float, Optional[str]]], source: str = "generated") -> int:
+        """rows: (username, score, value_ton, status). Лучший результат по нику сохраняется."""
+        gen = self.next_generation()
+        now = datetime.now().isoformat(timespec="seconds")
+        for name, score, value, status in rows:
+            self.conn.execute(
+                """
+                INSERT INTO gene_pool (username, score, value_ton, status, source, generation, added_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(username) DO UPDATE SET
+                    score = MAX(score, excluded.score),
+                    value_ton = MAX(value_ton, excluded.value_ton),
+                    status = COALESCE(excluded.status, status)
+                """,
+                (name, int(score), float(value), status, source, gen, now),
+            )
+        self.conn.commit()
+        return len(rows)
+
+    def top(self, n: int = 60) -> list[tuple[str, float]]:
+        """[(ник, фитнес)] — лучшие особи для скрещивания."""
+        rows = self.conn.execute("SELECT username, score, value_ton, status FROM gene_pool").fetchall()
+        ranked = sorted(((u, self.fitness(s, v, st)) for u, s, v, st in rows),
+                        key=lambda x: x[1], reverse=True)
+        return ranked[:n]
+
+    def close(self) -> None:
+        self.conn.close()
 
 
 class UsernameGenerator:
@@ -89,12 +170,17 @@ class UsernameGenerator:
     DEFAULT_MIX = {"portmanteau": 0.40, "themed": 0.25, "affix": 0.20, "leet": 0.15}
     # Smart Generate — только ликвидные стратегии:
     SMART_MIX = {"market": 0.55, "themed": 0.25, "word": 0.10, "portmanteau": 0.10}
+    # Интерактивный режим: эволюция генофонда + рыночные стратегии.
+    EVOLVED_MIX = {"evolved": 0.45, "market": 0.30, "themed": 0.15, "word": 0.05, "portmanteau": 0.05}
+
+    # Вероятность мутации потомка при скрещивании.
+    MUTATION_RATE = 0.35
 
     def __init__(
         self,
         dictionary_dir: str | Path = "dictionaries",
         seed: int | None = None,
-        min_length: int = 4,
+        min_length: int = MIN_LENGTH,
         max_length: int = 14,
         patterns: list[tuple[str, float]] | None = None,
     ) -> None:
@@ -105,7 +191,7 @@ class UsernameGenerator:
         self.rng = random.Random(seed)
         self.dictionary = load_dictionary(dictionary_dir)
         self.words = sorted(flatten(self.dictionary))
-        self.min_length = max(MIN_LEN, min_length)
+        self.min_length = max(MIN_LENGTH, min_length)   # короче 5 — никогда
         self.max_length = min(MAX_LEN, max_length)
         self._pools: dict[object, list[str]] = {}   # кэш выборок слов по длине
 
@@ -115,6 +201,13 @@ class UsernameGenerator:
         self.real_words = sorted(set(self.premium) | set(self.dictionary.get("nouns", [])))
         self.patterns: list[tuple[str, float]] = []
         self.set_patterns(patterns or [])
+        # Генофонд для эволюции: [(ник, фитнес)] и функция разбиения ника на корни.
+        self.gene_pool: list[tuple[str, float]] = []
+        self.segmenter: Callable[[str], list[str]] = self._simple_segment
+        self._root_category: dict[str, str] = {}
+        for cat, words in self.dictionary.items():
+            for w in words:
+                self._root_category.setdefault(w, cat)
 
         # Индекс «первые k букв -> слова» для склеек с наложением (neon + onyx).
         self._prefix_index: dict[str, list[str]] = defaultdict(list)
@@ -153,6 +246,79 @@ class UsernameGenerator:
         if not self.patterns:
             # Базы Fragment нет — опираемся на тематический словарь с равными весами.
             self.patterns = [(w, 1.0) for w in self.premium if 3 <= len(w) <= 7]
+
+    # ------------------------------------------------------------------
+    # 0. Эволюция: скрещивание и мутация лучших ников из gene_pool
+    # ------------------------------------------------------------------
+    def set_gene_pool(self, parents: list[tuple[str, float]],
+                      segmenter: Callable[[str], list[str]] | None = None) -> None:
+        """
+        parents — [(ник, фитнес)] из GenePool.top(); segmenter — функция ник -> корни
+        (например, analyzer.Analyzer.segment). Пустой пул -> эволюция стартует
+        с корней дорогих продаж Fragment (self.patterns).
+        """
+        self.gene_pool = [(p, max(f, 0.1)) for p, f in parents if p]
+        if segmenter is not None:
+            self.segmenter = segmenter
+
+    def _simple_segment(self, name: str) -> list[str]:
+        """Запасное разбиение: самое длинное словарное слово в начале + остаток."""
+        letters = re.sub(r"[^a-z]", "", name)
+        known = set(self.words)
+        for k in range(len(letters), 2, -1):
+            head, tail = letters[:k], letters[k:]
+            if head in known:
+                return [head] + ([tail] if tail in known else [])
+        return []
+
+    def _parent_roots(self) -> list[tuple[str, float]]:
+        """Корни родителей с весом родителя: cryptolord (фитнес 80) -> crypto, lord."""
+        roots: dict[str, float] = {}
+        for name, fit in self.gene_pool:
+            for root in self.segmenter(name):
+                if len(root) >= 2:
+                    roots[root] = max(roots.get(root, 0), fit)
+        if not roots:
+            # Генофонд пуст — первое поколение берет корни дорогих продаж.
+            return list(self.patterns)
+        return list(roots.items())
+
+    def _mutate(self, roots: list[str]) -> list[str]:
+        """Одна случайная мутация: замена корня на слово той же категории, аффикс, перестановка."""
+        roots = list(roots)
+        kind = self.rng.random()
+        i = self.rng.randrange(len(roots))
+        if kind < 0.40:
+            cat = self._root_category.get(roots[i])
+            same = self.dictionary.get(cat, []) if cat else []
+            if same:
+                roots[i] = self.rng.choice(same)              # crypto+lord -> crypto+king
+        elif kind < 0.65:
+            roots.append(self.rng.choice(MARKET_SUFFIXES))     # web+pay -> web+pay+hub
+        elif kind < 0.80:
+            roots.insert(0, self.rng.choice(MARKET_PREFIXES))  # bank -> my+bank
+        elif len(roots) >= 2:
+            roots.reverse()                                    # lord+crypto
+        else:
+            roots[i] = roots[i] + "s" if not roots[i].endswith("s") else roots[i]
+        return roots
+
+    def evolved(self) -> str:
+        """Один потомок: корень родителя A + корень родителя B (+ мутация)."""
+        pool = self._parent_roots()
+        names, weights = zip(*pool)
+        a, b = self.rng.choices(names, weights, k=2)
+        if a == b:
+            b = self.rng.choice(names)
+        child = [a, b] if a != b else [a]
+        if self.rng.random() < self.MUTATION_RATE or len(child) == 1:
+            child = self._mutate(child)
+        # Не склеиваем слишком много корней: 3+ слова читаются хуже.
+        return "".join(child[:3])
+
+    def generate_evolved_names(self, count: int = 200) -> list[Candidate]:
+        """Только эволюционные ники: скрещивание и мутация лучших корней генофонда."""
+        return self.generate(count, {"evolved": 1.0})
 
     # ------------------------------------------------------------------
     # 1. Market — по образцу дорогих продаж Fragment
@@ -283,6 +449,7 @@ class UsernameGenerator:
             "portmanteau": self.portmanteau,
             "affix": self.with_affix,
             "leet": self.leet,
+            "evolved": self.evolved,
         }
         kinds = [k for k in mix if k in makers and mix[k] > 0]
         if not kinds:
