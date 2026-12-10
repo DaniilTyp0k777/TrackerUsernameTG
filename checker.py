@@ -1,18 +1,31 @@
 """
-checker.py — безопасная проверка доступности юзернеймов.
+checker.py — безопасная проверка доступности юзернеймов (режим «1 аккаунт, без прокси»).
 
-Проверка идет через contacts.ResolveUsernameRequest: он показывает не только
-«занят / свободен», но и КЕМ занят ник — юзером/ботом (Taken (User), реальный
-конкурент) или каналом/группой (Taken (Channel)). Для ников, которые никому не
-назначены, делается одна подтверждающая проверка account.CheckUsernameRequest
-(резерв Telegram и лоты Fragment тоже «не назначены», но занять их нельзя).
+Главное правило: аккаунт не должен получать FloodWait, даже ценой скорости.
+Тяжелый contacts.ResolveUsernameRequest давал FloodWait на 21 час, поэтому в
+массовой проверке используется ТОЛЬКО легкий account.CheckUsernameRequest:
+  * True  -> Available (ник можно занять);
+  * False -> Taken (занят: юзер, канал, резерв — кто именно, смотрим потом вручную);
+  * USERNAME_INVALID -> Invalid, USERNAME_PURCHASE_AVAILABLE -> Fragment.
+Один ник = ровно один запрос к Telegram.
 
-Главное правило: НЕ спамить запросами, иначе FloodWait и бан. ResolveUsername
-лимитируется Telegram строже, чем CheckUsername, поэтому паузы не уменьшай.
-Что для этого сделано:
+Человеческий ритм (SafePacer):
+  * пауза 3-6 с между запросами (delay_min / delay_max в config.json);
+  * каждые 20 запросов «перекур» 1-2 минуты (break_every / break_min / break_max);
+  * не больше 150 проверок за запуск (max_checks_per_run) — остальное main.py
+    сохраняет в pending.txt и проверит в следующий раз.
+
+FloodWait: если он меньше часа (flood_max_sleep) — спим и продолжаем; если больше —
+FloodWaitStop: main.py сохраняет проверенное в CSV, пишет
+«[!] Telegram выдал бан на X часов. Аккаунт в безопасности. Ждем...» и завершается.
+
+Локальный стоп-лист (без запроса): bot / admin / support / moderator в нике или
+совпадение с топ-1000 английских слов (stoplists/common_en_top1000.txt) ->
+Taken (Local).
+
+Остальное как раньше:
 
   * Кэш SQLite: ник, проверенный сегодня, повторно не проверяется.
-  * Случайная пауза 5-15 с между запросами (на каждый аккаунт отдельно).
   * Пул SOCKS5-прокси: каждый аккаунт подключается через свой прокси из пула,
     при обрыве соединения прокси помечается плохим и берется следующий.
     ВАЖНО: FloodWait Telegram выдает на АККАУНТ, а не на IP. Прокси скрывают
@@ -42,12 +55,50 @@ from urllib.parse import unquote, urlparse
 import aiohttp
 from aiohttp_socks import ProxyConnector
 from telethon import TelegramClient, errors, functions
-from telethon.tl import types
 
 from config import Config
 
 # Обычные юзернеймы в Telegram — от 5 символов. Короче — только Fragment.
 TELEGRAM_MIN_LEN = 5
+
+# Локальный стоп-лист: такие ники почти всегда заняты — запрос не тратим.
+STOP_SUBSTRINGS = ("bot", "admin", "support", "moderator")
+COMMON_WORDS_FILE = Path(__file__).resolve().parent / "stoplists" / "common_en_top1000.txt"
+
+
+def load_common_words(path: str | Path = COMMON_WORDS_FILE) -> set[str]:
+    file = Path(path)
+    if not file.exists():
+        return set()
+    return {ln.strip().lower() for ln in file.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.startswith("#")}
+
+
+def local_stop_reason(username: str, common_words: set[str]) -> Optional[str]:
+    """Причина поставить Taken (Local) без запроса к Telegram, или None."""
+    name = username.lower()
+    for word in STOP_SUBSTRINGS:
+        if word in name:
+            return f"стоп-слово «{word}»"
+    if name in common_words:
+        return "слово из топ-1000 английских"
+    return None
+
+
+class FloodWaitStop(Exception):
+    """FloodWait дольше flood_max_sleep: проверку надо остановить и сохранить результаты."""
+
+    def __init__(self, seconds: int) -> None:
+        super().__init__(f"FloodWait {seconds} с")
+        self.seconds = seconds
+
+    @property
+    def hours(self) -> float:
+        return self.seconds / 3600
+
+
+class RunLimitReached(Exception):
+    """Исчерпан лимит проверок за запуск (max_checks_per_run)."""
 
 
 class NetworkFailure(Exception):
@@ -68,7 +119,8 @@ class Status(str, Enum):
     PENDING = "Pending"
     CHECKING = "Checking"
     AVAILABLE = "Available"   # свободен — можно занять прямо сейчас
-    TAKEN = "Taken"           # занят (резерв Telegram или продан на Fragment)
+    TAKEN = "Taken"           # занят (CheckUsername = False): юзер, канал, резерв...
+    TAKEN_LOCAL = "Taken (Local)"      # отсеян локальным стоп-листом, запрос не тратили
     TAKEN_USER = "Taken (User)"        # ник у юзера или бота — реальный конкурент
     TAKEN_CHANNEL = "Taken (Channel)"  # ник висит на канале или группе
     FRAGMENT = "Fragment"     # выставлен на Fragment (аукцион / продажа)
@@ -362,6 +414,45 @@ class FragmentClient:
 
 
 # ---------------------------------------------------------------------------
+# Человеческий ритм запросов
+# ---------------------------------------------------------------------------
+class SafePacer:
+    """
+    Паузы между запросами: 3-6 с перед каждым, «перекур» 1-2 мин каждые 20 запросов,
+    не больше max_checks запросов за запуск. sleep подменяется в тестах.
+    """
+
+    def __init__(self, cfg: Config, on_status: Callable[[str], None],
+                 sleep: Callable[[float], "asyncio.Future"] = asyncio.sleep,
+                 rng: Optional[random.Random] = None) -> None:
+        self.cfg = cfg
+        self.on_status = on_status
+        self.sleep = sleep
+        self.rng = rng or random.Random()
+        self.sent = 0                 # запросов к Telegram за этот запуск
+        self.slept = 0.0              # для отчета и тестов
+
+    async def _wait(self, seconds: float, label: str) -> None:
+        self.slept += seconds
+        if self.sleep is not asyncio.sleep:          # тесты: без реального ожидания
+            await self.sleep(seconds)
+            return
+        end = time.monotonic() + seconds
+        while (remaining := end - time.monotonic()) > 0:
+            self.on_status(f"{label}: {remaining:4.0f} с")   # обратный отсчет в таблице
+            await asyncio.sleep(min(1.0, remaining))
+
+    async def before_request(self) -> None:
+        if self.sent >= self.cfg.max_checks_per_run:
+            raise RunLimitReached(f"лимит {self.cfg.max_checks_per_run} проверок за запуск")
+        if self.sent and self.cfg.break_every and self.sent % self.cfg.break_every == 0:
+            await self._wait(self.rng.uniform(self.cfg.break_min, self.cfg.break_max), "перекур")
+        elif self.sent:
+            await self._wait(self.rng.uniform(self.cfg.delay_min, self.cfg.delay_max), "пауза")
+        self.sent += 1
+
+
+# ---------------------------------------------------------------------------
 # Основной чекер
 # ---------------------------------------------------------------------------
 class UsernameChecker:
@@ -381,6 +472,8 @@ class UsernameChecker:
         self.fragment_enabled = cfg.fragment_check if fragment is None else fragment
         self.fragment = FragmentClient(self.pool, cfg)
         self.on_status = on_status or (lambda _text: None)
+        self.pacer = SafePacer(cfg, self.on_status)
+        self.common_words = load_common_words()
 
     # --- жизненный цикл ----------------------------------------------
     async def start(self) -> None:
@@ -400,6 +493,11 @@ class UsernameChecker:
         if cached:
             return cached
 
+        reason = local_stop_reason(username, self.common_words)
+        if reason:
+            # Стоп-лист: запрос не тратим и в кэш не пишем (это не ответ Telegram).
+            return CheckResult(username, Status.TAKEN_LOCAL, reason)
+
         if len(username) < TELEGRAM_MIN_LEN:
             result = await self._check_short(username)
         else:
@@ -409,118 +507,51 @@ class UsernameChecker:
         return result
 
     # --- Telegram ----------------------------------------------------
-    async def _acquire_slot(self) -> AccountSlot:
-        """
-        Ждет аккаунт, которому уже можно слать запрос (прошла пауза 5-15 с
-        и/или FloodWait). Пока ждем — показываем обратный отсчет.
-        """
-        slot = min(self.slots, key=lambda s: s.next_allowed)
-        while True:
-            remaining = slot.next_allowed - time.monotonic()
-            if remaining <= 0:
-                return slot
-            self.on_status(f"[{slot.name}] пауза {remaining:4.0f} с")
-            await asyncio.sleep(min(1.0, remaining))
-
-    def _schedule_delay(self, slot: AccountSlot) -> None:
-        slot.next_allowed = time.monotonic() + random.uniform(self.cfg.delay_min, self.cfg.delay_max)
-
     async def _rpc(self, username: str, request):
         """
-        Выполняет запрос к Telegram с паузами между запросами, FloodWait и сменой
-        прокси при сетевых ошибках. Ошибки RPC (UsernameNotOccupied и т.п.)
-        пробрасываются вызывающему; сетевой отказ после 3 попыток -> NetworkFailure.
+        Один запрос к Telegram в человеческом ритме (SafePacer). FloodWait:
+        до flood_max_sleep — спим и повторяем, дольше — FloodWaitStop (main.py
+        сохраняет результаты и завершает прогон). Сетевые ошибки — переподключение,
+        после 3 попыток NetworkFailure. Ошибки RPC пробрасываются вызывающему.
         """
+        slot = self.slots[0]          # режим одного аккаунта: без ротации
         network_errors = 0
         while True:
-            slot = await self._acquire_slot()
-            self.on_status(f"[{slot.name}] проверяю @{username}")
+            await self.pacer.before_request()
+            self.on_status(f"[{slot.name}] проверяю @{username} ({self.pacer.sent}/"
+                           f"{self.cfg.max_checks_per_run})")
             try:
                 slot.requests += 1
-                result = await slot.client(request)
-                self._schedule_delay(slot)
-                return result
+                return await slot.client(request)
             except errors.FloodWaitError as exc:
-                # Не падаем: этот аккаунт засыпает, запрос повторится
-                # (на другом аккаунте, если он есть, или на этом после паузы).
+                if exc.seconds > self.cfg.flood_max_sleep:
+                    raise FloodWaitStop(exc.seconds) from exc
                 wait = exc.seconds + self.cfg.flood_extra_sleep
-                slot.next_allowed = time.monotonic() + wait
-                self.on_status(f"[{slot.name}] FloodWait: сплю {wait} с")
+                await self.pacer._wait(wait, f"FloodWait {exc.seconds} с, жду")
                 continue
             except errors.RPCError:
-                self._schedule_delay(slot)
                 raise
             except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
-                # Сетевая проблема (часто — умер прокси): переподключаемся через следующий.
                 network_errors += 1
                 if network_errors > 3:
                     raise NetworkFailure(f"сеть: {exc}") from exc
-                self.on_status(f"[{slot.name}] ошибка сети, меняю прокси")
+                self.on_status(f"[{slot.name}] ошибка сети, переподключаюсь")
                 try:
                     await slot.reconnect()
                 except RuntimeError as rexc:
                     raise NetworkFailure(str(rexc)) from rexc
 
-    @staticmethod
-    def _owner_kind(resolved) -> str:
-        """Кто владеет ником: User / Bot / Channel / Group (по ответу ResolveUsername)."""
-        peer = resolved.peer
-        if isinstance(peer, types.PeerUser):
-            user = next((u for u in resolved.users if u.id == peer.user_id), None)
-            return "Bot" if user is not None and getattr(user, "bot", False) else "User"
-        if isinstance(peer, types.PeerChannel):
-            chat = next((c for c in resolved.chats if c.id == peer.channel_id), None)
-            return "Group" if chat is not None and getattr(chat, "megagroup", False) else "Channel"
-        return "Group"   # PeerChat — обычная группа
-
     async def _check_telegram(self, username: str) -> CheckResult:
         """
-        contacts.ResolveUsernameRequest показывает, КТО держит ник:
-          * UsernameNotOccupied -> ник никому не назначен (дальше подтверждаем, что
-            его можно занять: он может быть в резерве или продаваться на Fragment);
-          * User / Bot          -> Taken (User): ник у живого конкурента;
-          * Channel / Group     -> Taken (Channel): ник висит на канале или группе.
+        Только account.CheckUsernameRequest (легкий запрос):
+          True  -> Available, False -> Taken;
+          USERNAME_INVALID -> Invalid; USERNAME_PURCHASE_AVAILABLE -> Fragment.
+        Кто держит занятый ник (юзер или канал), в массовой проверке не выясняем.
         """
-        try:
-            resolved = await self._rpc(username, functions.contacts.ResolveUsernameRequest(username=username))
-        except errors.UsernameNotOccupiedError:
-            return await self._confirm_free(username)
-        except errors.UsernameInvalidError:
-            # ResolveUsername отвечает USERNAME_INVALID не только на синтаксис, но и на
-            # ники, которые Telegram держит в резерве или продает на Fragment. Одна
-            # проверка CheckUsername разводит эти причины по разным статусам.
-            return await self._confirm_free(username, after_invalid=True)
-        except errors.RPCError as exc:
-            if _is_purchase_available(exc):
-                return await self._fragment_result(username, default_taken=False)
-            return CheckResult(username, Status.ERROR, exc.message or type(exc).__name__)
-        except NetworkFailure as exc:
-            return CheckResult(username, Status.ERROR, str(exc))
-
-        owner = self._owner_kind(resolved)
-        status = Status.TAKEN_USER if owner in ("User", "Bot") else Status.TAKEN_CHANNEL
-        labels = {"User": "юзер", "Bot": "бот", "Channel": "канал", "Group": "группа"}
-        if self.fragment_enabled:
-            # Владелец мог выставить ник на продажу — тогда он покупаемый.
-            return await self._fragment_result(username, default_taken=True,
-                                               taken_status=status, owner=labels[owner])
-        return CheckResult(username, status, labels[owner])
-
-    async def _confirm_free(self, username: str, after_invalid: bool = False) -> CheckResult:
-        """
-        Ник не назначен ни юзеру, ни каналу (или ResolveUsername ответил Invalid).
-        Одна проверка CheckUsername разводит причины:
-          * True                 -> Available (можно занять);
-          * PURCHASE_AVAILABLE   -> Fragment (продается / ждет аукциона);
-          * USERNAME_INVALID     -> Invalid (запрещен правилами Telegram);
-          * False                -> Reserved (в резерве Telegram).
-        Таких ников мало, так что лишний запрос почти не добавляет нагрузки.
-        """
-        source = "Resolve: invalid; " if after_invalid else ""
         try:
             free = await self._rpc(username, functions.account.CheckUsernameRequest(username=username))
         except errors.UsernameInvalidError:
-            return CheckResult(username, Status.INVALID, f"{source}недопустим правилами Telegram")
+            return CheckResult(username, Status.INVALID, "недопустим правилами Telegram")
         except errors.RPCError as exc:
             if _is_purchase_available(exc):
                 return await self._fragment_result(username, default_taken=False)
@@ -530,9 +561,9 @@ class UsernameChecker:
         if free:
             return CheckResult(username, Status.AVAILABLE, "свободен")
         if self.fragment_enabled:
-            return await self._fragment_result(username, default_taken=True,
-                                               taken_status=Status.RESERVED, owner="резерв")
-        return CheckResult(username, Status.RESERVED, f"{source}в резерве Telegram")
+            # fragment.com — веб-страница, не запрос к Telegram: аккаунт не нагружает.
+            return await self._fragment_result(username, default_taken=True)
+        return CheckResult(username, Status.TAKEN, "занят")
 
     # --- Fragment ----------------------------------------------------
     async def _check_short(self, username: str) -> CheckResult:

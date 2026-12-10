@@ -24,12 +24,21 @@ class Config:
     # Пул SOCKS5-прокси: "socks5://user:pass@host:port" или "host:port".
     proxies: list[str] = field(default_factory=list)
 
-    # Случайная пауза между запросами к Telegram (секунды) — на каждый аккаунт.
-    delay_min: float = 5.0
-    delay_max: float = 15.0
+    # Случайная пауза между запросами к Telegram (секунды). Проверка идет только
+    # легким CheckUsername, поэтому 3-6 с достаточно; «перекуры» ниже добавляют запас.
+    delay_min: float = 3.0
+    delay_max: float = 6.0
+    # Каждые break_every запросов — «перекур» break_min..break_max секунд.
+    break_every: int = 20
+    break_min: float = 60.0
+    break_max: float = 120.0
+    # Жесткий лимит запросов к Telegram за один запуск (остальное — в pending.txt).
+    max_checks_per_run: int = 150
 
     # Запас сверх FloodWait, чтобы не попасть в повторный флуд сразу после паузы.
     flood_extra_sleep: int = 10
+    # FloodWait короче этого (секунды) пережидаем; длиннее — сохраняемся и выходим.
+    flood_max_sleep: int = 3600
 
     # Проверять ли Fragment для занятых/коротких ников.
     fragment_check: bool = True
@@ -57,6 +66,10 @@ class Config:
             raise ValueError("Список sessions пуст — нужен хотя бы один аккаунт.")
         if self.delay_min < 0 or self.delay_max < self.delay_min:
             raise ValueError("Некорректные delay_min/delay_max.")
+        if self.break_min < 0 or self.break_max < self.break_min:
+            raise ValueError("Некорректные break_min/break_max.")
+        if self.max_checks_per_run < 1:
+            raise ValueError("max_checks_per_run должен быть >= 1.")
 
 
 def load_config(path: str | Path = "config.json") -> Config:
