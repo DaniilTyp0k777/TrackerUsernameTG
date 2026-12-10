@@ -8,6 +8,8 @@ analyzer.py — глубокий анализ юзернейма: смысл, ф
     семантика    0-35   analyze_semantics: реальные корни, тематика, сочетаемость
     фонетика     0-25   analyze_phonetics: 3+ согласные подряд, чередование
     визуал       0-15   analyze_visuals: путаница rn/m, l/1, o/0, повторы
+    штраф        до -33 analyze_predictability: банальный суффикс (X+bot/box/ai/pay/dev)
+                        -25, заезженный корень (встречается в корпусе > 10 раз) -4 каждый
 
 Плюс оценка стоимости в TON (valuation.Valuator) и короткий отчет «почему такой балл».
 
@@ -20,7 +22,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
-from wordlists import PREMIUM_CATEGORIES, load_dictionary
+from wordlists import (BANAL_ROOT_LIMIT, BANAL_SUFFIXES, PREMIUM_CATEGORIES, RARE_CATEGORIES,
+                       load_dictionary, root_frequency)
+
+BANAL_SUFFIX_PENALTY = 25    # X + bot / box / ai / pay / dev
+BANAL_ROOT_PENALTY = 4       # за каждый заезженный корень (не больше двух)
 
 VOWELS = set("aeiouy")
 
@@ -47,7 +53,8 @@ CONFUSABLE_PAIRS = {"rn": "m", "vv": "w", "cl": "d", "nn": "m", "ii": "u"}
 CONFUSABLE_DIGITS = {"1": "l/i", "0": "o", "5": "s", "8": "b", "6": "b", "9": "g"}
 
 # Порядок категорий: первая подходящая — «главная» категория слова.
-CATEGORY_ORDER = ("finance", "crypto", "it", "nouns", "games", "english", "slang", "nicks")
+CATEGORY_ORDER = ("finance", "crypto", "it", "nouns", "games", "english", "slang", "nicks",
+                  *RARE_CATEGORIES)
 
 
 @dataclass
@@ -84,6 +91,21 @@ class Analyzer:
         for cat in CATEGORY_ORDER:
             for w in self.dictionary.get(cat, []):
                 self.category.setdefault(w, cat)
+
+        # Корпус для «банальности» корней: словари + продажи Fragment (+ генофонд
+        # и текущая пачка генерации — добавляются через set_corpus).
+        self._base_corpus = [w for ws in self.dictionary.values() for w in ws]
+        if db is not None:
+            self._base_corpus += list(db.dataframe()["username"])
+        self.root_counts: dict[str, int] = {}
+        self.set_corpus([])
+
+    def set_corpus(self, extra_names: list[str]) -> None:
+        """Пересчитывает частоту корней с учетом генофонда и свежей пачки ников."""
+        self.root_counts = root_frequency(self.words, self._base_corpus + list(extra_names))
+
+    def is_banal_root(self, root: str) -> bool:
+        return self.root_counts.get(root, 0) > BANAL_ROOT_LIMIT
 
     # ------------------------------------------------------------------
     # Разбиение на корни
@@ -151,6 +173,15 @@ class Analyzer:
             # Тематика + определение или две тематики — хорошее сочетание.
             others = [c for r, c in zip(roots, cats) if r not in premium]
             if not others or any(r in POSITIVE_WORDS for r in roots) or set(others) <= {"english", "nouns"}:
+                score += 3
+                notes.append("сочетается")
+        rare = [r for r, c in zip(roots, cats) if c in RARE_CATEGORIES]
+        if rare and not negative:
+            # Мифология / латынь / Sci-Fi / редкие прилагательные: aether+lord, void+punk.
+            # Бонус чуть выше премиум-тематики: у редких корней нет аналогов на Fragment.
+            score += 6
+            notes.append("редкая тема")
+            if len(roots) >= 2 and "сочетается" not in notes:
                 score += 3
                 notes.append("сочетается")
         if negative:
@@ -258,11 +289,37 @@ class Analyzer:
         hint = comp.describe() if comp.relation != "точное совпадение" else ""
         return round(points, 1), hint
 
+    # ------------------------------------------------------------------
+    # 4. Предсказуемость (штраф)
+    # ------------------------------------------------------------------
+    def analyze_predictability(self, username: str, roots: Optional[list[str]] = None) -> PartResult:
+        """
+        Штраф (0..-33) за ники, которые сквоттеры перебрали первыми:
+          * банальный суффикс: metabot, dogebox, bankai, gamepay, webdev -> -25;
+          * заезженный корень (встречается в корпусе > 10 раз) -> -4 за каждый, максимум 2.
+        Реальные слова целиком (robot, inbox) не штрафуются: суффикс считается,
+        только если ник разбивается на 2+ корня и последний корень — из стоп-листа.
+        """
+        if roots is None:
+            roots, _ = self.segment(re.sub(r"[^a-z]", "", username.lower()))
+        penalty = 0.0
+        notes: list[str] = []
+        if len(roots) >= 2 and roots[-1] in BANAL_SUFFIXES:
+            penalty -= BANAL_SUFFIX_PENALTY
+            notes.append(f"банально: -{roots[-1]}")
+        banal = [r for r in roots if self.is_banal_root(r)][:2]
+        if banal:
+            penalty -= BANAL_ROOT_PENALTY * len(banal)
+            notes.append("заезжено: " + ", ".join(banal))
+        return PartResult(penalty, notes, {"banal_roots": banal})
+
     def analyze(self, username: str) -> UsernameAnalysis:
         name = username.lower().lstrip("@")
         sem = self.analyze_semantics(name)
         pho = self.analyze_phonetics(name)
         vis = self.analyze_visuals(name)
+        roots = sem.details.get("roots") or []
+        pred = self.analyze_predictability(name, roots)
 
         valuation = self.valuator.estimate(name) if self.valuator else None
         frag, hint = self.fragment_points(valuation)
@@ -272,12 +329,13 @@ class Analyzer:
             "semantics": sem.score,
             "phonetics": pho.score,
             "visuals": vis.score,
+            "predictability": pred.score,
         }
         score = int(round(max(0.0, min(100.0, sum(parts.values())))))
 
-        roots = sem.details.get("roots") or []
         head = "+".join(roots) if roots else "—"
-        notes = sem.notes + pho.notes + vis.notes
+        # Штраф за банальность показываем первым — это главное объяснение низкого балла.
+        notes = pred.notes + sem.notes + pho.notes + vis.notes
         report = " · ".join([head] + notes[:4])
         value = valuation.value_ton if valuation else 0.0
         return UsernameAnalysis(name, score, value, parts, report, hint)
@@ -308,9 +366,14 @@ def analyze_visuals(username: str) -> PartResult:
     return Analyzer.analyze_visuals(username)
 
 
+def analyze_predictability(username: str) -> PartResult:
+    return _get().analyze_predictability(username)
+
+
 if __name__ == "__main__":
-    for sample in ["defiice", "bugpure", "cryptolord", "webdev", "xkrtzab",
-                   "burnrn", "l1ght", "moneyyy", "tokenbank", "the_real_zen"]:
+    for sample in ["defiice", "bugpure", "cryptolord", "metabot", "dogebox", "aetherlord",
+                   "voidpunk", "robot", "xkrtzab", "burnrn", "l1ght", "tokenbank"]:
         s, p, v = analyze_semantics(sample), analyze_phonetics(sample), analyze_visuals(sample)
-        print(f"{sample:14} sem={s.score:4.1f} {s.details.get('roots')} {s.notes} | "
-              f"pho={p.score:4.1f} {p.notes} | vis={v.score:4.1f} {v.notes}")
+        pr = analyze_predictability(sample)
+        print(f"{sample:12} sem={s.score:4.1f} {s.details.get('roots')} {s.notes} | "
+              f"pho={p.score:4.1f} | vis={v.score:4.1f} {v.notes} | pred={pr.score:5.1f} {pr.notes}")
