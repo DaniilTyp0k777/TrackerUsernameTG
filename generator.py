@@ -90,8 +90,6 @@ VALID_RE = re.compile(r"^[a-z][a-z0-9_]*[a-z0-9]$")
 # их не принимает, а 4-символьные бывают только коллекционными на Fragment).
 MIN_LENGTH = 5
 MAX_LEN = 32
-# Ник, занятый каналом, попадает в генофонд только при скоре выше этого порога.
-CHANNEL_MIN_SCORE = 90
 
 
 @dataclass(frozen=True)
@@ -116,8 +114,8 @@ def is_valid_username(name: str) -> bool:
 # ---------------------------------------------------------------------------
 class GenePool:
     """
-    Хранит проверенные хорошие ники прошлых запусков: свободные (Available) и
-    высокоскоровые ники, занятые каналами (см. qualifies). Эволюционный генератор
+    Хранит проверенные хорошие ники прошлых запусков: только свободные (Available),
+    прошедшие пороги скора и стоимости (их задает main.py). Эволюционный генератор
     скрещивает именно их — от запуска к запуску пул становится «умнее».
     Свободные ники получают бонус к фитнесу.
     """
@@ -156,13 +154,11 @@ class GenePool:
     @staticmethod
     def qualifies(score: float, status: Optional[str]) -> bool:
         """
-        В генофонд попадают ТОЛЬКО:
-          * свободные ники (Available) — их корни реально работают;
-          * ники со скором > 90, занятые каналом/группой (Taken (Channel)) —
-            корень хороший, просто ник висит на канале мертвым грузом.
-        Ники юзеров, непроверенные (dry-run) и прочие — нет.
+        В генофонд попадают ТОЛЬКО свободные ники (Available) — их корни реально
+        работают. Пороги скора и стоимости main.py проверяет до вызова add_many.
+        Занятые (в т.ч. каналами), непроверенные (dry-run) и прочие — нет.
         """
-        return status == "Available" or (status == "Taken (Channel)" and score > CHANNEL_MIN_SCORE)
+        return status == "Available"
 
     def prune(self) -> int:
         """Убирает из пула записи, которые не проходят qualifies() (например, из старых версий)."""
@@ -222,6 +218,9 @@ class UsernameGenerator:
     SMART_MIX = {"market": 0.55, "themed": 0.25, "word": 0.10, "portmanteau": 0.10}
     # Интерактивный режим: эволюция генофонда + редкие словари + немного рыночных стратегий.
     EVOLVED_MIX = {"evolved": 0.35, "rare": 0.35, "market": 0.15, "themed": 0.10, "word": 0.05}
+    # Базовые доли для обучающегося режима; learning.StrategyAllocator сдвигает их
+    # к стратегиям с высокой долей свободных (но не ниже 10% каждой).
+    LEARNING_MIX = {"evolved": 0.30, "rare": 0.25, "themed": 0.20, "market": 0.15, "word": 0.10}
 
     # Вероятность мутации потомка при скрещивании.
     MUTATION_RATE = 0.35
@@ -252,8 +251,17 @@ class UsernameGenerator:
         # Редкие словари (мифология, латынь, Sci-Fi, прилагательные) из dictionaries/*.txt.
         self.rare_words = sorted(w for w in words_by_category(self.dictionary, RARE_CATEGORIES)
                                  if len(w) >= 3)
+        # Только «чисто редкие» слова (не встречаются в обычных категориях).
+        common = words_by_category(self.dictionary, ("english", "nouns", "it", "crypto",
+                                                     "finance", "games", "slang"))
+        self._rare_set = set(self.rare_words) - common
         # Учет банальности: внешняя проверка (analyzer.is_banal_root) + счетчик этой пачки.
         self.is_banal_root: Callable[[str], bool] = lambda _root: False
+        # Обратная связь обучающегося цикла (set_feedback); по умолчанию нейтральная.
+        self.root_feedback: Callable[[str], float] = lambda _root: 1.0
+        self.suffix_feedback: Callable[[str], float] = lambda _suffix: 1.0
+        self.banned_prefixes: set[str] = set()
+        self.banned_suffixes: set[str] = set()
         self._root_uses: Counter[str] = Counter()
         self.patterns: list[tuple[str, float]] = []
         self.set_patterns(patterns or [])
@@ -345,8 +353,30 @@ class UsernameGenerator:
         """Проверка «корень заезжен» (например, analyzer.Analyzer.is_banal_root)."""
         self.is_banal_root = is_banal_root
 
+    def set_feedback(self, root_weight: Callable[[str], float] | None = None,
+                     suffix_weight: Callable[[str], float] | None = None,
+                     banned_prefixes: tuple[str, ...] = (),
+                     banned_suffixes: tuple[str, ...] = ()) -> None:
+        """
+        Обратная связь от обучающегося цикла (learning.RootStats):
+          * root_weight(root)  — множитель веса корня (часто занят -> <1, дает свободные -> >1);
+          * suffix_weight(suf) — то же для окончаний;
+          * banned_*           — банальные шаблоны, которые фильтр все равно отсечет,
+                                 поэтому генератор их не собирает и не тратит попытки.
+        """
+        if root_weight is not None:
+            self.root_feedback = root_weight
+        if suffix_weight is not None:
+            self.suffix_feedback = suffix_weight
+        self.banned_prefixes = set(banned_prefixes)
+        self.banned_suffixes = set(banned_suffixes)
+
     def _root_weight(self, root: str, weight: float) -> float:
-        """Заезженный корень (в корпусе или уже > 10 раз в этой пачке) — вдвое реже."""
+        """
+        Вес корня: обратная связь из истории проверок x штраф за заезженность
+        (в корпусе или уже > 10 раз в этой пачке — вдвое реже).
+        """
+        weight *= self.root_feedback(root)
         if self.is_banal_root(root) or self._root_uses[root] > BANAL_ROOT_LIMIT:
             return weight * BANAL_ROOT_WEIGHT
         return weight
@@ -358,9 +388,15 @@ class UsernameGenerator:
         return root
 
     def _suffix(self, options: list[str] = MARKET_SUFFIXES) -> str:
-        """Суффикс с пониженным весом банальных (bot, box, ai, pay, dev)."""
-        weights = [BANAL_SUFFIX_WEIGHT if s in BANAL_SUFFIXES else 1.0 for s in options]
+        """Суффикс: банальные (bot, box, ai, pay, dev) реже, запрещенные — никогда."""
+        options = [s for s in options if s not in self.banned_suffixes] or list(options)
+        weights = [(BANAL_SUFFIX_WEIGHT if s in BANAL_SUFFIXES else 1.0) * self.suffix_feedback(s)
+                   for s in options]
         return self.rng.choices(options, weights)[0]
+
+    def _prefix(self) -> str:
+        options = [p for p in MARKET_PREFIXES if p not in self.banned_prefixes] or MARKET_PREFIXES
+        return self.rng.choice(options)
 
     def _mutate(self, roots: list[str]) -> list[str]:
         """Одна случайная мутация: замена корня на слово той же категории, аффикс, перестановка."""
@@ -375,7 +411,7 @@ class UsernameGenerator:
         elif kind < 0.65:
             roots.append(self._suffix(MARKET_SUFFIXES + RARE_SUFFIXES))   # void -> void+punk
         elif kind < 0.80:
-            roots.insert(0, self.rng.choice(MARKET_PREFIXES))  # bank -> my+bank
+            roots.insert(0, self._prefix())                    # bank -> neo+bank
         elif len(roots) >= 2:
             roots.reverse()                                    # lord+crypto
         else:
@@ -388,6 +424,9 @@ class UsernameGenerator:
         a, b = self._choose_root(pool), self._choose_root(pool)
         if a == b:
             b = self.rng.choice([r for r, _ in pool])
+        if a in self._rare_set and b in self._rare_set:
+            # Два редких корня (lex+ymir) — бессмыслица; второй берем из рыночных корней.
+            b = self._pattern_root()
         child = [a, b] if a != b else [a]
         if self.rng.random() < self.MUTATION_RATE or len(child) == 1:
             child = self._mutate(child)
@@ -417,7 +456,7 @@ class UsernameGenerator:
                 return ""
             return root + suffix
         if roll < 0.85:
-            return self.rng.choice(MARKET_PREFIXES) + root
+            return self._prefix() + root
         # Два рыночных корня: bank + chat -> bankchat
         other = self._pattern_root()
         return "" if other == root else root + other
@@ -434,7 +473,10 @@ class UsernameGenerator:
             return ""
         if "rare_pool" not in self._pools:
             self._pools["rare_pool"] = self.rare_words
-            self._pools["rare_mates"] = sorted(set(self.rare_words) | set(self.dictionary.get("english", [])))
+            # Пара для редкого корня — понятное слово (english / nouns), а не второй
+            # редкий корень: lex+ymir, pax+opal — бессмыслица, фильтр их все равно отсечет.
+            self._pools["rare_mates"] = sorted(set(self.dictionary.get("english", []))
+                                               | set(self.dictionary.get("nouns", [])))
         a = self._choose_root([(w, 1.0) for w in self._pools["rare_pool"]])
         roll = self.rng.random()
         if roll < 0.45:
