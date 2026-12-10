@@ -181,11 +181,107 @@ def test_result_writer_is_incremental_and_skips_pending(tmp_path):
     assert rows[2][11] == ""                                 # P(free) не выдуман
 
 
-def test_pending_roundtrip(tmp_path, monkeypatch):
+def test_pending_roundtrip(tmp_path):
     from main import load_pending, save_pending
-    monkeypatch.chdir(tmp_path)
-    assert save_pending([_row("alphaone"), _row("betatwo"), _row("alphaone")]) == 2
-    assert [c.username for c in load_pending()] == ["alphaone", "betatwo"]
+    path = str(tmp_path / "pending.txt")
+    assert save_pending([_row("alphaone"), _row("betatwo"), _row("alphaone")], path) == 2
+    assert [c.username for c in load_pending(path)] == ["alphaone", "betatwo"]
+
+
+# ---------------------------------------------------------------------------
+# Доработки по ревью PR #6
+# ---------------------------------------------------------------------------
+class AuthFloodClient:
+    """Имитация TelegramClient: FloodWait на шаге авторизации (connect/is_user_authorized/start)."""
+
+    def __init__(self):
+        self.disconnected = False
+
+    async def connect(self):
+        return None
+
+    async def is_user_authorized(self):
+        raise errors.FloodWaitError(request=None, capture=7200)
+
+    async def disconnect(self):
+        self.disconnected = True
+
+
+def test_floodwait_during_connect_is_saved_and_blocks_next_run(tmp_path, monkeypatch):
+    import checker as chk
+    client = AuthFloodClient()
+    monkeypatch.setattr(chk, "TelegramClient", lambda *a, **k: client)
+    cfg = Config(api_id=1, api_hash="x", db_path=str(tmp_path / "c.sqlite3"),
+                 sessions=[str(tmp_path / "s")], fragment_check=False)
+    ch = UsernameChecker(cfg, CheckCache(cfg.db_path))
+    with pytest.raises(chk.FloodWaitStop) as info:
+        asyncio.run(ch.start())
+    assert info.value.seconds == 7200
+    assert client.disconnected                              # соединение закрыто
+    with pytest.raises(chk.FloodWaitStop):                  # и этот чекер больше не работает
+        asyncio.run(ch.check("anyname"))
+    # Следующий запуск: ограничение из SQLite, к Telegram не подключаемся вовсе.
+    calls = []
+    monkeypatch.setattr(chk, "TelegramClient", lambda *a, **k: calls.append(1))
+    ch2 = UsernameChecker(cfg, CheckCache(cfg.db_path))
+    with pytest.raises(chk.FloodWaitStop) as again:
+        asyncio.run(ch2.start())
+    assert 7100 < again.value.seconds <= 7201 and calls == []
+
+
+def test_floodwait_during_reconnect_is_saved(tmp_path):
+    class Fails:
+        async def __call__(self, req):
+            raise ConnectionError("reset")
+
+    ch = _checker(tmp_path, Fails())
+
+    async def reconnect_flood():
+        raise errors.FloodWaitError(request=None, capture=600)
+
+    ch.slot.reconnect = reconnect_flood
+    import checker as chk
+    with pytest.raises(chk.FloodWaitStop):
+        asyncio.run(ch.check("somename"))
+    assert ch.cache.flood_remaining() > 590
+
+
+def test_pending_file_anchored_to_project(tmp_path, monkeypatch):
+    from config import PROJECT_ROOT
+    from main import load_pending, save_pending
+    monkeypatch.chdir(tmp_path)                              # запуск из чужой папки
+    cfg = load_config("config.json")
+    assert cfg.pending_file == str(PROJECT_ROOT / "pending.txt")
+    monkeypatch.setattr(cfg, "pending_file", str(tmp_path / "proj" / "pending.txt"))
+    (tmp_path / "proj").mkdir()
+    save_pending([_row("gammaone")], cfg.pending_file)
+    assert not (tmp_path / "pending.txt").exists()          # не в текущей папке
+    assert [c.username for c in load_pending(cfg.pending_file)] == ["gammaone"]
+
+
+def test_all_found_names_stay_visible_and_logged(tmp_path):
+    found = tmp_path / "found.txt"
+    view = RunView(total=150, limit=150, found_path=found)
+    names = [f"find{i:03d}" for i in range(60)]
+    for n in names:
+        view.add(n, "Available", 20.0, 70, f"https://t.me/{n}")
+    for i in range(20):
+        view.add(f"lot{i:02d}x", "Fragment", 9.0, 60, "", "On auction", "auction", f"{100 + i}")
+    text = _render(view)
+    assert all(f"@{n}" in text for n in names)               # ни одна находка не скрыта
+    assert all(f"@lot{i:02d}x" in text for i in range(20))
+    assert str(found) in text                                # путь к полному списку на экране
+    lines = found.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 80 and lines[0].startswith("Available\t@find000")
+
+
+def test_final_summary_lists_every_find(capsys):
+    import main
+    rows = [_row(f"sum{i:03d}", "Available") for i in range(45)] + [_row("lotsum", "Fragment")]
+    main.console.width = 200
+    main.show_summary(rows, 50.0)
+    out = capsys.readouterr().out
+    assert all(f"@sum{i:03d}" in out for i in range(45)) and "@lotsum" in out
 
 
 def test_history_survives_restart(tmp_path):
