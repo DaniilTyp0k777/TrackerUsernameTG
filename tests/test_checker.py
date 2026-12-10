@@ -83,11 +83,22 @@ def test_run_limit_150(tmp_path):
     assert len(client.calls) == 150
 
 
-def test_short_floodwait_is_slept_through(tmp_path):
+def test_any_floodwait_stops_and_blocks_further_requests(tmp_path):
     ch, client, sleeps = _checker(tmp_path)
     client.flood_on, client.flood_seconds = "freeflood", 300
-    assert asyncio.run(ch.check("freeflood")).status == Status.AVAILABLE
-    assert 310 in sleeps                                   # 300 + запас 10 с
+    with pytest.raises(FloodWaitStop) as info:
+        asyncio.run(ch.check("freeflood"))
+    assert info.value.seconds == 300 and "5 мин" in info.value.text()
+    assert 300 not in sleeps and 310 not in sleeps         # не ждем и не повторяем
+    with pytest.raises(FloodWaitStop):                     # дальше — ни одного запроса
+        asyncio.run(ch.check("freeother"))
+    assert client.calls == ["freeflood"]
+    # Новый запуск (новый чекер на той же базе) не подключается, пока ограничение действует.
+    ch2, client2, _ = _checker(tmp_path)
+    with pytest.raises(FloodWaitStop) as again:
+        asyncio.run(ch2.start())
+    assert 0 < again.value.seconds <= 301
+    assert client2.calls == []
 
 
 def test_long_floodwait_stops_the_run(tmp_path):

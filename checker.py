@@ -15,9 +15,14 @@ checker.py — безопасная проверка доступности юз
   * не больше 150 проверок за запуск (max_checks_per_run) — остальное main.py
     сохраняет в pending.txt и проверит в следующий раз.
 
-FloodWait: если он меньше часа (flood_max_sleep) — спим и продолжаем; если больше —
-FloodWaitStop: main.py сохраняет проверенное в CSV, пишет
-«[!] Telegram выдал бан на X часов. Аккаунт в безопасности. Ждем...» и завершается.
+FloodWait (любой длительности): проверка сразу останавливается, новых запросов нет.
+Время окончания ограничения записывается в SQLite (таблица flood_state), и до
+этого момента чекер не подключается к Telegram даже при новом запуске. main.py
+сохраняет проверенное в CSV/историю, непроверенное — в pending.txt.
+
+Сетевая ошибка: запрос НЕ повторяется (ник получает Error и перепроверится в
+следующий раз), соединение переподключается один раз; 3 сетевые ошибки подряд —
+остановка прогона (ConnectionLost). Запросы строго последовательные, один аккаунт.
 
 Локальный стоп-лист (без запроса): bot / admin / support / moderator в нике или
 совпадение с топ-1000 английских слов (stoplists/common_en_top1000.txt) ->
@@ -46,7 +51,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
@@ -86,15 +91,27 @@ def local_stop_reason(username: str, common_words: set[str]) -> Optional[str]:
 
 
 class FloodWaitStop(Exception):
-    """FloodWait дольше flood_max_sleep: проверку надо остановить и сохранить результаты."""
+    """Telegram выдал FloodWait (или он еще действует): проверку останавливаем."""
 
-    def __init__(self, seconds: int) -> None:
-        super().__init__(f"FloodWait {seconds} с")
-        self.seconds = seconds
+    def __init__(self, seconds: int, until: Optional[datetime] = None) -> None:
+        self.seconds = int(seconds)
+        self.until = until or datetime.now() + timedelta(seconds=self.seconds)
+        super().__init__(f"FloodWait {self.seconds} с (до {self.until:%d.%m %H:%M:%S})")
 
     @property
     def hours(self) -> float:
         return self.seconds / 3600
+
+    def text(self) -> str:
+        """«2 ч 14 мин 5 с, до 11.12 03:40:12»."""
+        h, rest = divmod(self.seconds, 3600)
+        m, sec = divmod(rest, 60)
+        span = (f"{h} ч " if h else "") + (f"{m} мин " if h or m else "") + f"{sec} с"
+        return f"{span}, до {self.until:%d.%m %H:%M:%S}"
+
+
+class ConnectionLost(Exception):
+    """Несколько сетевых ошибок подряд: прогон останавливается, чтобы не долбить сервер."""
 
 
 class RunLimitReached(Exception):
@@ -135,6 +152,8 @@ class CheckResult:
     status: Status
     detail: str = ""          # пояснение: цена на Fragment, причина ошибки и т.п.
     cached: bool = False
+    fragment_state: str = ""  # auction | sale | available | sold | taken | not_listed | unknown
+    fragment_price: str = ""  # минимальная ставка / цена / цена продажи, TON
 
     @property
     def link(self) -> str:
@@ -164,7 +183,24 @@ class CheckCache:
             )
             """
         )
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS flood_state ("
+            "id INTEGER PRIMARY KEY CHECK (id = 1), until_ts REAL NOT NULL, seconds INTEGER, set_at TEXT)"
+        )
         self.conn.commit()
+
+    # --- FloodWait переживает перезапуск ------------------------------
+    def set_flood(self, seconds: int) -> datetime:
+        until = time.time() + seconds
+        self.conn.execute("INSERT OR REPLACE INTO flood_state VALUES (1, ?, ?, ?)",
+                          (until, int(seconds), datetime.now().isoformat(timespec="seconds")))
+        self.conn.commit()
+        return datetime.fromtimestamp(until)
+
+    def flood_remaining(self) -> int:
+        """Сколько секунд еще действует последний FloodWait (0 — не действует)."""
+        row = self.conn.execute("SELECT until_ts FROM flood_state WHERE id = 1").fetchone()
+        return max(0, int(row[0] - time.time()) + 1) if row and row[0] > time.time() else 0
 
     def get_today(self, username: str) -> Optional[CheckResult]:
         """Результат, если ник уже проверяли сегодня, иначе None."""
@@ -310,16 +346,17 @@ class AccountSlot:
                 connection_retries=2,
                 timeout=20,
             )
+            self.client = client          # чтобы закрыть соединение и при FloodWait на входе
             try:
                 await client.connect()
                 if not await client.is_user_authorized():
                     await client.start()  # интерактивный вход: телефон + код (+ 2FA)
-                self.client = client
                 return
             except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
                 last_error = exc
                 self.pool.mark_bad(self.proxy)
                 await client.disconnect()
+                self.client = None
         raise RuntimeError(f"[{self.name}] не удалось подключиться: {last_error}")
 
     async def reconnect(self) -> None:
@@ -342,19 +379,23 @@ class FragmentInfo:
     state: str            # auction | sale | available | sold | taken | not_listed | unknown
     price_ton: str = ""
 
+    LABELS = {
+        "auction": "On auction", "sale": "For sale", "available": "Available (можно начать аукцион)",
+        "sold": "Sold", "taken": "Taken", "not_listed": "Not listed", "unknown": "Unknown",
+    }
+
     @property
     def is_buyable(self) -> bool:
         """Можно ли этот ник купить/выиграть на Fragment прямо сейчас."""
         return self.state in ("auction", "sale", "available")
 
+    @property
+    def label(self) -> str:
+        return self.LABELS.get(self.state, "Unknown")
+
     def describe(self) -> str:
-        names = {
-            "auction": "аукцион", "sale": "продажа", "available": "можно начать аукцион",
-            "sold": "продан", "taken": "занят", "not_listed": "нет на Fragment",
-            "unknown": "статус не распознан",
-        }
-        text = names.get(self.state, self.state)
-        return f"{text}, {self.price_ton} TON" if self.price_ton else text
+        price_word = {"auction": "ставка от", "sale": "цена", "sold": "продан за"}.get(self.state, "")
+        return f"{self.label}, {price_word} {self.price_ton} TON" if self.price_ton and price_word else self.label
 
 
 class FragmentClient:
@@ -401,16 +442,25 @@ class FragmentClient:
             self.pool.mark_bad(proxy)
             raise
 
+        return self.parse_page(html, final_path)
+
+    @classmethod
+    def parse_page(cls, html: str, final_path: str) -> FragmentInfo:
+        """
+        Разбор страницы fragment.com/username/<name>. Непонятная разметка -> Unknown
+        (статус не придумываем). Цена — для аукциона (минимальная ставка), продажи и
+        проданного ника (цена сделки).
+        """
         # Если ника нет на Fragment, сайт перенаправляет на поиск (/?query=...).
         if not final_path.startswith("/username/"):
             return FragmentInfo("not_listed")
-
-        match = self.STATUS_RE.search(html)
+        match = cls.STATUS_RE.search(html)
         if not match:
             return FragmentInfo("unknown")
-        state = self.STATE_MAP.get(match.group(1).strip().lower(), "unknown")
-        price = self.PRICE_RE.search(html)
-        return FragmentInfo(state, price.group(1) if price and state in ("auction", "sale") else "")
+        state = cls.STATE_MAP.get(match.group(1).strip().lower(), "unknown")
+        price = cls.PRICE_RE.search(html)
+        keep_price = price and state in ("auction", "sale", "sold")
+        return FragmentInfo(state, price.group(1) if keep_price else "")
 
 
 # ---------------------------------------------------------------------------
@@ -431,16 +481,24 @@ class SafePacer:
         self.rng = rng or random.Random()
         self.sent = 0                 # запросов к Telegram за этот запуск
         self.slept = 0.0              # для отчета и тестов
+        self.waiting = ""             # «пауза» / «перекур» — для интерфейса
+        self.wait_until = 0.0         # monotonic-время конца паузы (обратный отсчет)
+
+    def remaining(self) -> float:
+        return max(0.0, self.wait_until - time.monotonic()) if self.waiting else 0.0
 
     async def _wait(self, seconds: float, label: str) -> None:
         self.slept += seconds
-        if self.sleep is not asyncio.sleep:          # тесты: без реального ожидания
-            await self.sleep(seconds)
-            return
-        end = time.monotonic() + seconds
-        while (remaining := end - time.monotonic()) > 0:
-            self.on_status(f"{label}: {remaining:4.0f} с")   # обратный отсчет в таблице
-            await asyncio.sleep(min(1.0, remaining))
+        self.waiting, self.wait_until = label, time.monotonic() + seconds
+        try:
+            if self.sleep is not asyncio.sleep:      # тесты: без реального ожидания
+                await self.sleep(seconds)
+                return
+            while (remaining := self.wait_until - time.monotonic()) > 0:
+                self.on_status(f"{label}: {remaining:4.0f} с")   # обратный отсчет
+                await asyncio.sleep(min(1.0, remaining))
+        finally:
+            self.waiting = ""
 
     async def before_request(self) -> None:
         if self.sent >= self.cfg.max_checks_per_run:
@@ -474,20 +532,62 @@ class UsernameChecker:
         self.on_status = on_status or (lambda _text: None)
         self.pacer = SafePacer(cfg, self.on_status)
         self.common_words = load_common_words()
+        self.connection = "не подключено"     # для интерфейса
+        self.network_errors = 0               # подряд
+        self.stopped: Optional[Exception] = None
+
+    @property
+    def slot(self) -> AccountSlot:
+        """Единственный используемый аккаунт: без ротации аккаунтов в обход ограничений."""
+        return self.slots[0]
 
     # --- жизненный цикл ----------------------------------------------
     async def start(self) -> None:
-        for slot in self.slots:
-            await slot.connect()
+        """
+        Подключает ОДИН аккаунт (первый в sessions). Если прошлый FloodWait еще
+        действует — не подключается вовсе (FloodWaitStop с точным остатком).
+        """
+        remaining = self.cache.flood_remaining()
+        if remaining:
+            self.connection = "FloodWait еще действует"
+            raise FloodWaitStop(remaining)
+        if len(self.slots) > 1:
+            self.on_status(f"используется только {self.slot.name}; остальные sessions игнорируются")
+        self.connection = "подключение..."
+        await self._connect_guarded(self.slot.connect)
+        self.connection = f"подключено ({self.slot.name})"
+
+    async def _connect_guarded(self, connect) -> None:
+        """
+        Подключение / авторизация / переподключение. FloodWait здесь (connect,
+        is_user_authorized, вход по коду) обрабатывается так же, как в _rpc:
+        время окончания -> SQLite, соединение закрывается, дальше запросов нет.
+        """
+        try:
+            await connect()
+        except errors.FloodWaitError as exc:
+            until = self.cache.set_flood(exc.seconds)
+            self.connection = f"FloodWait при подключении, до {until:%d.%m %H:%M:%S}"
+            self.stopped = FloodWaitStop(exc.seconds, until)
+            client = self.slot.client
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001 — уже останавливаемся
+                    pass
+            raise self.stopped from exc
 
     async def close(self) -> None:
-        for slot in self.slots:
-            await slot.disconnect()
+        await self.slot.disconnect()
+        self.connection = "отключено"
         self.cache.close()
 
     # --- публичный метод ---------------------------------------------
     async def check(self, username: str) -> CheckResult:
         username = username.lower()
+        if self.stopped is not None:
+            # После FloodWait / потери связи новых запросов нет.
+            raise self.stopped
 
         cached = self.cache.get_today(username)
         if cached:
@@ -509,37 +609,45 @@ class UsernameChecker:
     # --- Telegram ----------------------------------------------------
     async def _rpc(self, username: str, request):
         """
-        Один запрос к Telegram в человеческом ритме (SafePacer). FloodWait:
-        до flood_max_sleep — спим и повторяем, дольше — FloodWaitStop (main.py
-        сохраняет результаты и завершает прогон). Сетевые ошибки — переподключение,
-        после 3 попыток NetworkFailure. Ошибки RPC пробрасываются вызывающему.
+        Ровно один запрос к Telegram в человеческом ритме (SafePacer):
+          * FloodWait любой длины -> записываем время окончания в SQLite и
+            останавливаемся (FloodWaitStop); дальше этот чекер запросов не шлет;
+          * сетевая ошибка -> запрос не повторяем (NetworkFailure -> Error), одно
+            переподключение; 3 ошибки подряд -> ConnectionLost;
+          * ошибки RPC (USERNAME_INVALID и т.п.) пробрасываются вызывающему.
         """
-        slot = self.slots[0]          # режим одного аккаунта: без ротации
-        network_errors = 0
-        while True:
-            await self.pacer.before_request()
-            self.on_status(f"[{slot.name}] проверяю @{username} ({self.pacer.sent}/"
-                           f"{self.cfg.max_checks_per_run})")
+        slot = self.slot
+        await self.pacer.before_request()
+        self.on_status(f"[{slot.name}] проверяю @{username} ({self.pacer.sent}/"
+                       f"{self.cfg.max_checks_per_run})")
+        try:
+            slot.requests += 1
+            result = await slot.client(request)
+            self.network_errors = 0
+            return result
+        except errors.FloodWaitError as exc:
+            until = self.cache.set_flood(exc.seconds)
+            self.connection = f"FloodWait до {until:%d.%m %H:%M:%S}"
+            self.stopped = FloodWaitStop(exc.seconds, until)
+            raise self.stopped from exc
+        except errors.RPCError:
+            self.network_errors = 0
+            raise
+        except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
+            self.network_errors += 1
+            if self.network_errors >= 3:
+                self.connection = "нет связи"
+                self.stopped = ConnectionLost(f"{self.network_errors} сетевые ошибки подряд: {exc}")
+                raise self.stopped from exc
+            self.connection = "переподключение..."
             try:
-                slot.requests += 1
-                return await slot.client(request)
-            except errors.FloodWaitError as exc:
-                if exc.seconds > self.cfg.flood_max_sleep:
-                    raise FloodWaitStop(exc.seconds) from exc
-                wait = exc.seconds + self.cfg.flood_extra_sleep
-                await self.pacer._wait(wait, f"FloodWait {exc.seconds} с, жду")
-                continue
-            except errors.RPCError:
-                raise
-            except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
-                network_errors += 1
-                if network_errors > 3:
-                    raise NetworkFailure(f"сеть: {exc}") from exc
-                self.on_status(f"[{slot.name}] ошибка сети, переподключаюсь")
-                try:
-                    await slot.reconnect()
-                except RuntimeError as rexc:
-                    raise NetworkFailure(str(rexc)) from rexc
+                await self._connect_guarded(slot.reconnect)
+                self.connection = f"подключено ({slot.name})"
+            except RuntimeError as rexc:
+                self.connection = "нет связи"
+                self.stopped = ConnectionLost(str(rexc))
+                raise self.stopped from rexc
+            raise NetworkFailure(f"сеть: {exc}") from exc
 
     async def _check_telegram(self, username: str) -> CheckResult:
         """
@@ -574,16 +682,29 @@ class UsernameChecker:
 
     async def _fragment_result(self, username: str, default_taken: bool,
                                taken_status: Status = Status.TAKEN, owner: str = "") -> CheckResult:
+        """
+        default_taken=False — Telegram сам сказал «продается на Fragment»
+        (USERNAME_PURCHASE_AVAILABLE): статус всегда Fragment, а страница fragment.com
+        только уточняет состояние и цену (не распознали — Unknown, не Taken).
+        default_taken=True — ник занят; Fragment, если владелец выставил его на продажу.
+        Fragment — веб-страница, не запрос к Telegram.
+        """
         prefix = f"{owner}, " if owner else ""
         if not self.fragment_enabled:
-            status = taken_status if default_taken else Status.FRAGMENT
-            return CheckResult(username, status, owner or ("продается на Fragment" if not default_taken else ""))
+            if default_taken:
+                return CheckResult(username, taken_status, owner or "занят")
+            return CheckResult(username, Status.FRAGMENT, "продается на Fragment (состояние: Unknown)",
+                               fragment_state="unknown")
         self.on_status(f"Fragment: @{username}")
         try:
             info = await self.fragment.lookup(username)
         except Exception as exc:  # noqa: BLE001 — Fragment опционален, не роняем проверку
-            status = taken_status if default_taken else Status.FRAGMENT
-            return CheckResult(username, status, f"{prefix}Fragment недоступен: {type(exc).__name__}")
-        if info.is_buyable:
-            return CheckResult(username, Status.FRAGMENT, prefix + info.describe())
-        return CheckResult(username, taken_status, f"{prefix}Fragment: {info.describe()}")
+            if default_taken:
+                return CheckResult(username, taken_status, f"{prefix}Fragment недоступен: {type(exc).__name__}")
+            return CheckResult(username, Status.FRAGMENT, f"Unknown (Fragment недоступен: {type(exc).__name__})",
+                               fragment_state="unknown")
+        if info.is_buyable or not default_taken:
+            return CheckResult(username, Status.FRAGMENT, prefix + info.describe(),
+                               fragment_state=info.state, fragment_price=info.price_ton)
+        return CheckResult(username, taken_status, f"{prefix}Fragment: {info.describe()}",
+                           fragment_state=info.state, fragment_price=info.price_ton)
