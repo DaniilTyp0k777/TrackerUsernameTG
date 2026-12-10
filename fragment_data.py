@@ -325,14 +325,21 @@ class FragmentDB:
         return self.upsert(Sale(n, p, SOLD, "", "demo") for n, p in DEMO_SALES)
 
     def ensure_data(self, data_dir: str | Path = DEFAULT_DATA_DIR) -> str:
-        """Если таблица пуста — импортирует data_dir, иначе демо. Возвращает пояснение."""
+        """
+        Импортирует из data_dir файлы, которых еще нет в базе (новые выгрузки
+        подхватываются автоматически). Если база пуста и файлов нет — демо.
+        """
+        folder = Path(data_dir)
+        known = {r[0] for r in self.conn.execute("SELECT DISTINCT source FROM fragment_sales")}
+        report: dict[str, int] = {}
+        if folder.is_dir():
+            for file in sorted(folder.iterdir()):
+                if file.suffix.lower() in (".txt", ".csv", ".tsv") and file.name not in known:
+                    report.update(self.import_path(file))
+        if sum(report.values()):
+            return "импортировано: " + ", ".join(f"{k} ({v})" for k, v in report.items())
         if self.count():
             return f"в базе {self.count()} записей Fragment"
-        folder = Path(data_dir)
-        if folder.is_dir():
-            report = self.import_path(folder)
-            if sum(report.values()):
-                return "импортировано: " + ", ".join(f"{k} ({v})" for k, v in report.items())
         return f"файлов нет — загружена демо-база ({self.seed_demo()} реальных продаж)"
 
     # --- чтение ------------------------------------------------------
