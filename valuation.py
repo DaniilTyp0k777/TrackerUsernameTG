@@ -12,10 +12,17 @@ scorer.py отвечает на вопрос «красивый ли ник» (0
   * Словарь — одно реальное слово ×1.0, два слова ×0.2, частично слова ×0.06,
     мусор ×0.02. Лит-спик, цифры и «_» дополнительно режут цену.
   * Тематика — IT / крипта / финансы ×1.8 (так продается на Fragment).
-  * Рынок — поправка по медиане продаж этой длины из fragment_sales.
+  * Корни — калибровка по квантилям fragment_sales: для каждого корня берется
+    медианный перцентиль цены продаж с этим корнем (0..1) и число таких продаж.
+    Выборка Fragment — топовые аукционы, абсолютные цены смещены вверх, поэтому
+    используются только ранги: перцентиль 0.5 -> x1, 0.9 -> x3, 0.1 -> x0.33;
+    корень без продаж -> перцентиль UNSEEN_ROOT_PCT. Спрос (число продаж) — x0.7..1.3.
+    Так ники одной длины и схемы получают разные оценки (раньше 14 из 18 — ровно 24 TON).
+  * Рынок — поправка по медианному перцентилю продаж этой длины (тоже ранги).
   * Аналоги — если в базе есть похожий проданный ник (@crypto для @cryptolord),
-    добавляется доля его цены: price × (длина корня / длина ника)² × COMPARABLE_FACTOR,
-    но не больше max(4 × оценка ника, 50 TON).
+    оценка растет на долю от себя: × (1 + (длина корня / длина ника)² ×
+    перцентиль цены аналога × COMPARABLE_MULT). Абсолютная цена аналога не
+    переносится: топовые аукционы (@news за 994k) задирали оценку всех похожих.
   * Точное совпадение с продажей — возвращается цена сделки.
 
 Все коэффициенты вынесены в константы — подстраивай под свои наблюдения.
@@ -24,6 +31,8 @@ scorer.py отвечает на вопрос «красивый ли ник» (0
 """
 from __future__ import annotations
 
+import bisect
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Optional
@@ -40,10 +49,11 @@ LENGTH_BASE = {4: 2500, 5: 900, 6: 300, 7: 120, 8: 55, 9: 30, 10: 18, 11: 12, 12
 LONG_BASE = 5  # 13+ символов
 
 THEME_MULT = 1.8           # IT / крипта / финансы
-COMPARABLE_FACTOR = 0.001  # какая доля цены похожего проданного ника переносится
-COMPARABLE_CAP_MULT = 4.0  # бонус аналога — не больше 4× собственной оценки ника...
-COMPARABLE_CAP_MIN = 50.0  # ...но до 50 TON разрешено всегда
+COMPARABLE_MULT = 1.5      # аналог с ценой в верхнем перцентиле -> до +150% к оценке
 LEET_DIGITS = set("013457")
+UNSEEN_ROOT_PCT = 0.35     # корень без продаж на Fragment — чуть ниже медианы
+ROOT_SPREAD = 4.0          # множитель корней = 2 ** (ROOT_SPREAD * (перцентиль - 0.5))
+DEMAND_FULL = 10           # столько продаж с корнем — максимальный спрос
 
 
 @dataclass
@@ -64,6 +74,19 @@ class Valuation:
     def short(self) -> str:
         return f"{format_ton(self.value_ton)} TON"
 
+    def breakdown(self) -> str:
+        """Разбивка оценки: база 120 x слова 0.2 x тема 1.8 x корни 1.6 x рынок 0.9 + аналог 3."""
+        p = self.parts
+        if "fragment_sale" in p:
+            return f"сделка Fragment {format_ton(p['fragment_sale'])}"
+        labels = (("length", "база"), ("word", "слова"), ("penalty", "штраф"), ("theme", "тема"),
+                  ("roots", "корни"), ("market", "рынок"), ("form", "звучание"))
+        out = " × ".join(f"{label} {p[key]:g}" for key, label in labels
+                         if key in p and not (key != "length" and p[key] == 1.0))
+        if p.get("comparable"):
+            out += f" + аналог {p['comparable']:g}"
+        return out
+
 
 class Valuator:
     """Оценщик. Без базы Fragment тоже работает — только без аналогов и рыночной поправки."""
@@ -76,20 +99,62 @@ class Valuator:
         self.premium = {w for w in words_by_category(self.dictionary, PREMIUM_CATEGORIES) if len(w) >= 2}
         # Переиспользуем покрытие словарем из скоринга (динамическое программирование).
         self.scorer = UsernameScorer(self.words)
-        self.length_factor = self._market_length_factor()
+        self.root_pct: dict[str, list[float]] = {}
+        self.cat_pct: dict[str, float] = {}     # медианный перцентиль продаж категории
+        self._prices: list[float] = []
+        self.length_factor: dict[int, float] = {}
+        self._calibrate()
 
-    def _market_length_factor(self) -> dict[int, float]:
-        """Насколько продажи этой длины дороже/дешевле средней (мягко, 0.7..1.5)."""
+    def _calibrate(self) -> None:
+        """
+        Квантильная калибровка по fragment_sales: перцентиль цены каждой продажи
+        внутри выборки -> списки перцентилей по корням и по длинам.
+        Длина: медианный перцентиль 0.5 -> x1, 0.8 -> x1.5, 0.2 -> x0.66 (мягко).
+        """
         if not self.db or not self.db.count():
-            return {}
-        stats = self.db.length_stats()
-        if stats.empty:
-            return {}
-        overall = float(stats["median_price"].median())
-        return {
-            int(row.length): min(1.5, max(0.7, (row.median_price / overall) ** 0.3))
-            for row in stats.itertuples(index=False)
-        }
+            return
+        sold = self.db.sold()
+        if sold.empty:
+            return
+        pct = sold["price_ton"].rank(pct=True)
+        self._prices = sorted(float(x) for x in sold["price_ton"])
+        by_len: dict[int, list[float]] = {}
+        by_cat: dict[str, list[float]] = {}
+        for name, p in zip(sold["username"], pct):
+            for r in self.db.roots_of(name):
+                self.root_pct.setdefault(r, []).append(float(p))
+            by_len.setdefault(len(name), []).append(float(p))
+            by_cat.setdefault(self.db.category_of(name), []).append(float(p))
+        self.cat_pct = {c: _median(v) for c, v in by_cat.items() if len(v) >= 3}
+        self.length_factor = {n: round(2 ** (1.2 * (_median(v) - 0.5)), 2)
+                              for n, v in by_len.items() if len(v) >= 3}
+
+    def price_pct(self, price: float) -> float:
+        """Перцентиль цены внутри выборки продаж Fragment (0..1)."""
+        if not self._prices:
+            return 0.5
+        return bisect.bisect_right(self._prices, price) / len(self._prices)
+
+    def _unseen_pct(self, root: str) -> float:
+        """
+        Корень без продаж: перцентиль его категории на Fragment (finance, crypto, ...)
+        со скидкой за отсутствие своих сделок; категории нет — UNSEEN_ROOT_PCT.
+        """
+        cat = self.db.category_of(root) if self.db else "other"
+        if cat in self.cat_pct and cat != "other":
+            return round(self.cat_pct[cat] - 0.1, 3)
+        return UNSEEN_ROOT_PCT - 0.05 * (len(root) > 5)
+
+    def root_factor(self, name: str) -> float:
+        """Множитель по перцентилям продаж корней ника и спросу на них (x0.17..x5)."""
+        if not self.root_pct or not self.db:
+            return 1.0
+        roots = self.db.roots_of(name)
+        pcts = [_median(self.root_pct[r]) if r in self.root_pct else self._unseen_pct(r) for r in roots]
+        level = sum(pcts) / len(pcts) if pcts else UNSEEN_ROOT_PCT
+        sales = sum(len(self.root_pct.get(r, [])) for r in roots)
+        demand = 0.7 + 0.6 * min(1.0, math.log1p(sales) / math.log1p(DEMAND_FULL))
+        return round(2 ** (ROOT_SPREAD * (level - 0.5)) * demand, 2)
 
     # ------------------------------------------------------------------
     def estimate(self, username: str) -> Valuation:
@@ -145,11 +210,13 @@ class Valuator:
         theme = THEME_MULT if premium else 1.0
         parts["theme"] = theme
 
-        # 5. Рынок по длине.
+        # 5. Корни (квантили продаж) и рынок по длине.
+        roots = self.root_factor(letters)
+        parts["roots"] = roots
         market = self.length_factor.get(len(name), 1.0)
         parts["market"] = round(market, 2)
 
-        value = base * word_mult * penalty * theme * market
+        value = base * word_mult * penalty * theme * roots * market
 
         # 6. Аналоги из fragment_sales.
         comparable = None
@@ -157,17 +224,20 @@ class Valuator:
             similar = self.db.find_similar(name, limit=1)
             if similar:
                 comparable = similar[0]
-                share = comparable.relevance ** 2 * COMPARABLE_FACTOR
+                share = comparable.relevance ** 2 * self.price_pct(comparable.price_ton) * COMPARABLE_MULT
                 if comparable.status != SOLD:
                     share *= 0.5  # ставка на аукционе — еще не сделка
-                bonus = comparable.price_ton * share * penalty
-                # Аналог не должен «перекрикивать» сам ник: @news за 994k
-                # не делает @newsbot тысячником.
-                bonus = min(bonus, max(COMPARABLE_CAP_MULT * value, COMPARABLE_CAP_MIN) * penalty)
+                bonus = value * share
                 parts["comparable"] = round(bonus, 1)
                 value += bonus
 
         return Valuation(name, round(value, 1), parts, comparable, is_word, premium)
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2
 
 
 # ---------------------------------------------------------------------------
@@ -200,5 +270,5 @@ if __name__ == "__main__":
             v = val.estimate(sample)
             mark = "GOLD" if v.is_gold else "    "
             hint = v.comparable.describe() if v.comparable else ""
-            print(f"{mark} {sample:14} {v.value_ton:>10.1f} TON  {v.parts}  {hint}")
+            print(f"{mark} {sample:14} {v.value_ton:>10.1f} TON  {v.breakdown()}  {hint}")
         demo.close()
