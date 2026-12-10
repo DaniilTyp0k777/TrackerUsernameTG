@@ -37,7 +37,7 @@ class Config:
 
     # Запас сверх FloodWait, чтобы не попасть в повторный флуд сразу после паузы.
     flood_extra_sleep: int = 10
-    # FloodWait короче этого (секунды) пережидаем; длиннее — сохраняемся и выходим.
+    # Устарело: теперь ЛЮБОЙ FloodWait останавливает проверку (поле оставлено для совместимости config.json).
     flood_max_sleep: int = 3600
 
     # Проверять ли Fragment для занятых/коротких ников.
@@ -55,6 +55,8 @@ class Config:
     fragment_data_dir: str = "fragment_data"
     # Ники дороже этого порога (TON) подсвечиваются золотым.
     gold_threshold: float = 50.0
+    # Откуда загружен конфиг (заполняет load_config; для диагностики).
+    config_source: str = ""
 
     def validate(self) -> None:
         if not self.api_id or not self.api_hash:
@@ -72,15 +74,34 @@ class Config:
             raise ValueError("max_checks_per_run должен быть >= 1.")
 
 
+PROJECT_ROOT = Path(__file__).resolve().parent
+
+
+def _anchor(value: str, base: Path) -> str:
+    p = Path(value)
+    return str(p if p.is_absolute() else (base / p))
+
+
 def load_config(path: str | Path = "config.json") -> Config:
     """Читает JSON-конфиг (если есть) и применяет переменные окружения."""
     data: dict = {}
     file = Path(path)
+    if not file.is_absolute() and not file.exists() and (PROJECT_ROOT / file).exists():
+        file = PROJECT_ROOT / file        # запуск не из папки проекта
     if file.exists():
         data = json.loads(file.read_text(encoding="utf-8"))
 
     known = Config.__dataclass_fields__.keys()
     cfg = Config(**{k: v for k, v in data.items() if k in known})
+
+    # Относительные пути считаем от папки config.json (или проекта), а не от текущей
+    # папки: иначе запуск из другой папки молча создавал НОВУЮ базу data/cache.sqlite3
+    # (пустая история, «0 проверок») и новую сессию Telegram.
+    base = file.resolve().parent if file.exists() else PROJECT_ROOT
+    cfg.config_source = str(file.resolve()) if file.exists() else "(нет config.json — значения по умолчанию)"
+    for name in ("db_path", "results_dir", "dictionary_dir", "fragment_data_dir"):
+        setattr(cfg, name, _anchor(getattr(cfg, name), base))
+    cfg.sessions = [_anchor(s, base) for s in cfg.sessions]
 
     # Переменные окружения важнее файла — удобно, чтобы не хранить ключи на диске.
     if os.getenv("TG_API_ID"):
