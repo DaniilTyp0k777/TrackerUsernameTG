@@ -54,6 +54,16 @@ class NetworkFailure(Exception):
     """Сеть/прокси не ответили после нескольких попыток переподключения."""
 
 
+def _is_purchase_available(exc: Exception) -> bool:
+    """
+    USERNAME_PURCHASE_AVAILABLE — ник продается на Fragment. telethon поднимает
+    UsernamePurchaseAvailableError, у которого exc.message = 'BAD_REQUEST', поэтому
+    проверка только по тексту никогда не срабатывала и такие ники уходили в Error.
+    """
+    return (isinstance(exc, getattr(errors, "UsernamePurchaseAvailableError", ()))
+            or "PURCHASE_AVAILABLE" in (getattr(exc, "message", "") or ""))
+
+
 class Status(str, Enum):
     PENDING = "Pending"
     CHECKING = "Checking"
@@ -62,7 +72,8 @@ class Status(str, Enum):
     TAKEN_USER = "Taken (User)"        # ник у юзера или бота — реальный конкурент
     TAKEN_CHANNEL = "Taken (Channel)"  # ник висит на канале или группе
     FRAGMENT = "Fragment"     # выставлен на Fragment (аукцион / продажа)
-    INVALID = "Invalid"       # недопустим или зарезервирован Telegram
+    RESERVED = "Reserved"     # зарезервирован Telegram: не назначен, но занять нельзя
+    INVALID = "Invalid"       # недопустим по правилам Telegram (синтаксис, запрещенные слова)
     ERROR = "Error"
 
 
@@ -475,9 +486,12 @@ class UsernameChecker:
         except errors.UsernameNotOccupiedError:
             return await self._confirm_free(username)
         except errors.UsernameInvalidError:
-            return CheckResult(username, Status.INVALID, "недопустим или зарезервирован")
+            # ResolveUsername отвечает USERNAME_INVALID не только на синтаксис, но и на
+            # ники, которые Telegram держит в резерве или продает на Fragment. Одна
+            # проверка CheckUsername разводит эти причины по разным статусам.
+            return await self._confirm_free(username, after_invalid=True)
         except errors.RPCError as exc:
-            if "PURCHASE_AVAILABLE" in (exc.message or ""):
+            if _is_purchase_available(exc):
                 return await self._fragment_result(username, default_taken=False)
             return CheckResult(username, Status.ERROR, exc.message or type(exc).__name__)
         except NetworkFailure as exc:
@@ -492,18 +506,23 @@ class UsernameChecker:
                                                taken_status=status, owner=labels[owner])
         return CheckResult(username, status, labels[owner])
 
-    async def _confirm_free(self, username: str) -> CheckResult:
+    async def _confirm_free(self, username: str, after_invalid: bool = False) -> CheckResult:
         """
-        Ник не назначен ни юзеру, ни каналу. Одна проверка CheckUsername отличает
-        «можно занять» от резерва Telegram и лота на Fragment (PURCHASE_AVAILABLE).
+        Ник не назначен ни юзеру, ни каналу (или ResolveUsername ответил Invalid).
+        Одна проверка CheckUsername разводит причины:
+          * True                 -> Available (можно занять);
+          * PURCHASE_AVAILABLE   -> Fragment (продается / ждет аукциона);
+          * USERNAME_INVALID     -> Invalid (запрещен правилами Telegram);
+          * False                -> Reserved (в резерве Telegram).
         Таких ников мало, так что лишний запрос почти не добавляет нагрузки.
         """
+        source = "Resolve: invalid; " if after_invalid else ""
         try:
             free = await self._rpc(username, functions.account.CheckUsernameRequest(username=username))
         except errors.UsernameInvalidError:
-            return CheckResult(username, Status.INVALID, "недопустим или зарезервирован")
+            return CheckResult(username, Status.INVALID, f"{source}недопустим правилами Telegram")
         except errors.RPCError as exc:
-            if "PURCHASE_AVAILABLE" in (exc.message or ""):
+            if _is_purchase_available(exc):
                 return await self._fragment_result(username, default_taken=False)
             return CheckResult(username, Status.ERROR, exc.message or type(exc).__name__)
         except NetworkFailure as exc:
@@ -511,8 +530,9 @@ class UsernameChecker:
         if free:
             return CheckResult(username, Status.AVAILABLE, "свободен")
         if self.fragment_enabled:
-            return await self._fragment_result(username, default_taken=True)
-        return CheckResult(username, Status.TAKEN, "в резерве")
+            return await self._fragment_result(username, default_taken=True,
+                                               taken_status=Status.RESERVED, owner="резерв")
+        return CheckResult(username, Status.RESERVED, f"{source}в резерве Telegram")
 
     # --- Fragment ----------------------------------------------------
     async def _check_short(self, username: str) -> CheckResult:

@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import math
 import re
 import sys
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional, TypeVar
@@ -24,10 +26,12 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from analyzer import Analyzer
+from analyzer import Analyzer, breakdown_text
 from config import Config, load_config
 from fragment_data import FragmentDB, format_ton
 from generator import MIN_LENGTH, GenePool, UsernameGenerator
+from learning import (HistoryRecord, NameHistory, QualityConfig, QualityFilter, RootStats,
+                      StrategyAllocator, prefilter_invalid)
 from valuation import Valuator
 
 console = Console()
@@ -40,12 +44,14 @@ STATUS_STYLE = {
     "Taken": "red",
     "Taken (User)": "red",          # реальный конкурент
     "Taken (Channel)": "yellow",    # висит на канале/группе
+    "Reserved": "dim yellow",       # резерв Telegram
     "Invalid": "dim yellow",
     "Error": "bold yellow",
 }
 GOLD = "bold gold1"          # ник дороже cfg.gold_threshold (по умолчанию 50 TON)
 MAX_LENGTH = 32              # предел Telegram
 WORD_SHARE = 0.2             # одиночные словарные слова почти всегда заняты — не больше 20% топа
+POOL_MIN_SCORE = 70          # порог скора для генофонда (вместе с порогом стоимости из вопросов)
 
 
 @dataclass
@@ -61,6 +67,10 @@ class RunParams:
     seed: Optional[int]            # None = случайная генерация
     check_fragment: bool
     dry_run: bool
+    min_value: float = 10.0        # порог стоимости (TON) для генофонда
+    max_root_repeats: int = 3      # один корень — не больше N раз в партии
+    learning: bool = True          # учитывать историю проверок
+    reset_history: bool = False    # стереть историю перед запуском
 
 
 @dataclass
@@ -77,6 +87,8 @@ class Row:
     detail: str = ""
     link: str = ""
     cached: bool = False
+    roots: list[str] = field(default_factory=list)
+    breakdown: str = ""            # разбивка скора: L15 Lq12 S32 P18 V10 B-25
 
 
 # ---------------------------------------------------------------------------
@@ -159,15 +171,36 @@ def ask_params() -> RunParams:
     check_fragment = ask("Проверять Fragment?", "+", yes_no, "+ да / - нет")
     dry_run = ask("Dry-run (не подключаться к Telegram)?", "-", yes_no,
                   "+ только генерация / - проверять через API")
+    min_value = ask("Порог стоимости для генофонда, TON", "10", float_in(0, 1_000_000),
+                    "свободный ник дешевле этого в генофонд не попадет")
+    max_root_repeats = ask("Максимум повторов одного корня в партии", "3", int_in(1, 50))
+    learning = ask("Режим обучения (учитывать историю проверок)?", "+", yes_no, "+ да / - нет")
+    reset_history = ask("Сбросить историю проверок?", "-", yes_no,
+                        "+ стереть черный список и статистику / - оставить")
     return RunParams(count, top_check, min_score, min_len, max_len, short_share,
-                     seed, check_fragment, dry_run)
+                     seed, check_fragment, dry_run, min_value, max_root_repeats,
+                     learning, reset_history)
 
 
 # ---------------------------------------------------------------------------
 # Генерация, анализ, отбор
 # ---------------------------------------------------------------------------
-def build_rows(params: RunParams, cfg: Config, db: FragmentDB,
-               analyzer: Analyzer, pool: GenePool) -> list[Row]:
+def build_rows(params: RunParams, cfg: Config, db: FragmentDB, analyzer: Analyzer,
+               pool: GenePool, history: NameHistory) -> tuple[list[Row], Counter]:
+    """
+    Генерация -> отсев до Telegram (черный список, предфильтр Invalid, фильтр качества,
+    порог скора) -> ранжирование -> выбор партии с ограничениями. Возвращает
+    (партия на проверку, счетчик отсева по причинам).
+    """
+    stats = RootStats.from_history(history.checked()) if params.learning else None
+    qfilter = QualityFilter(
+        segment=analyzer.segment,
+        category=lambda r: analyzer.category.get(r, "other"),
+        sold_names=db.sold()["username"],
+        config=QualityConfig(max_root_repeats=params.max_root_repeats,
+                             max_suffix_repeats=params.max_root_repeats),
+    )
+
     gen = UsernameGenerator(
         dictionary_dir=cfg.dictionary_dir,
         seed=params.seed,
@@ -181,52 +214,69 @@ def build_rows(params: RunParams, cfg: Config, db: FragmentDB,
                       segmenter=lambda n: analyzer.segment(re.sub(r"[^a-z]", "", n))[0])
     analyzer.set_corpus([name for name, _ in parents])
     gen.set_banality(analyzer.is_banal_root)
+    cfgq = qfilter.cfg
+    gen.set_feedback(
+        root_weight=stats.root_weight if stats else None,
+        suffix_weight=(lambda s: stats.template_weight(f"suf:{s}")) if stats else None,
+        banned_prefixes=tuple(p for p in cfgq.banal_prefixes if f"pre:{p}" not in qfilter.allowed_templates),
+        banned_suffixes=tuple(s for s in cfgq.banal_suffixes if f"suf:{s}" not in qfilter.allowed_templates),
+    )
+    mix = StrategyAllocator(UsernameGenerator.LEARNING_MIX).mix(stats)
 
     with console.status(f"Генерирую {params.count} ников (генофонд: {pool.count()} особей)..."):
-        candidates = gen.generate(params.count, UsernameGenerator.EVOLVED_MIX)
+        candidates = gen.generate(params.count, mix)
 
     # Частота корней с учетом свежей пачки: если генератор 30 раз выдал meta+X,
     # корень meta заезжен и такие ники получают штраф.
     analyzer.set_corpus([name for name, _ in parents] + [c.username for c in candidates])
 
-    known = set(db.dataframe()["username"])      # уже проданы / на аукционе
+    statuses = history.statuses()
+    dropped: Counter = Counter()
     rows: list[Row] = []
     with console.status(f"Анализирую {len(candidates)} ников..."):
         for c in candidates:
-            if c.username in known:
+            reason = (history.skip_reason(c.username, statuses)
+                      or (f"предфильтр Invalid: {r}" if (r := prefilter_invalid(c.username)) else None)
+                      or (f"качество: {q}" if (q := qfilter.reject_reason(c.username)) else None))
+            if reason:
+                dropped[reason.split(" (")[0]] += 1
                 continue
             a = analyzer.analyze(c.username)
             if params.min_score is not None and a.score < params.min_score:
+                dropped["ниже порога скора"] += 1
                 continue
-            rows.append(Row(c.username, c.kind, a.score, a.value_ton, a.report, a.hint))
+            roots = qfilter.roots(c.username)
+            rows.append(Row(c.username, c.kind, a.score, a.value_ton, a.report, a.hint,
+                            roots=roots, breakdown=breakdown_text(a.parts)))
 
-    rows.sort(key=lambda r: (-r.score, -r.value, r.username))
+    # Ранжирование: скор + бонус/штраф за то, как часто такие корни и шаблоны
+    # оказывались свободными (log2 множителя: x2 -> +10, x0.5 -> -10).
+    def priority(r: Row) -> float:
+        bonus = 10 * math.log2(stats.name_weight(r.roots)) if stats else 0.0
+        return r.score + bonus
+    rows.sort(key=lambda r: (-priority(r), -r.value, r.username))
 
-    top: list[Row] = []
-    max_words, words = int(params.top_check * WORD_SHARE), 0
-    max_short = int(params.top_check * (params.short_share or 0))
-    short = 0
-    for row in rows:
-        if row.kind == "word":
-            if words >= max_words:
-                continue
-            words += 1
-        if len(row.username) < 5:
-            if short >= max_short:
-                continue
-            short += 1
-        top.append(row)
-        if len(top) >= params.top_check:
-            break
+    # Одиночные словарные слова почти всегда заняты — не больше WORD_SHARE партии.
+    max_words = int(params.top_check * WORD_SHARE)
+    words = [r for r in rows if r.kind == "word"]
+    rows = [r for r in rows if r.kind != "word" or r in words[:max_words]]
+    dropped["лимит одиночных слов"] += len(words) - min(len(words), max_words)
+
+    top, skipped = qfilter.select(rows, params.top_check, roots_of=lambda r: r.roots,
+                                  name_of=lambda r: r.username)
+    dropped.update(skipped)
+    dropped = +dropped   # без нулевых счетчиков
 
     console.print(Panel.fit(
         f"Сгенерировано: [bold]{len(candidates)}[/]  ·  "
-        f"прошли порог{'' if params.min_score is None else f' (score ≥ {params.min_score})'}: "
-        f"[bold]{len(rows)}[/]  ·  в топе: [bold green]{len(top)}[/]  ·  "
-        f"[{GOLD}]дороже {cfg.gold_threshold:g} TON: {sum(r.value > cfg.gold_threshold for r in top)}[/]",
+        f"отсеяно до Telegram: [bold]{sum(dropped.values())}[/]  ·  "
+        f"в проверку: [bold green]{len(top)}[/]  ·  "
+        f"[{GOLD}]дороже {cfg.gold_threshold:g} TON: {sum(r.value > cfg.gold_threshold for r in top)}[/]\n"
+        f"Стратегии: " + ", ".join(f"{k} {v:.0%}" for k, v in mix.items())
+        + ("" if stats else "  [dim](обучение выключено)[/]"),
         title="Результат генерации",
     ))
-    return top
+    return top, dropped
 
 
 # ---------------------------------------------------------------------------
@@ -243,9 +293,13 @@ def value_cell(r: Row, threshold: float) -> Text:
 
 def analysis_text(r: Row) -> str:
     """Краткий отчет; для свободных ников — еще и похожая продажа на Fragment."""
+    text = r.analysis
     if r.status == "Available" and r.detail.startswith("свободен, "):
-        return f"{r.analysis} · {r.detail[len('свободен, '):]}"
-    return r.analysis
+        text = f"{text} · {r.detail[len('свободен, '):]}"
+    elif r.status in ("Invalid", "Reserved") and r.detail:
+        text = f"{text} · {r.detail}"          # причина Invalid / резерва
+    # Разбивка скора по компонентам — для отладки калибровки.
+    return f"{text} [dim]\\[{r.breakdown}][/]" if r.breakdown else text
 
 
 def show_dry_run(rows: list[Row], threshold: float) -> None:
@@ -255,7 +309,8 @@ def show_dry_run(rows: list[Row], threshold: float) -> None:
     table.add_column("Value (TON)", justify="right")
     table.add_column("Analysis", overflow="fold")
     for r in rows:
-        table.add_row(name_cell(r, threshold), str(r.score), value_cell(r, threshold), r.analysis)
+        table.add_row(name_cell(r, threshold), str(r.score), value_cell(r, threshold),
+                      Text.from_markup(analysis_text(r)))
     console.print(table)
 
 
@@ -277,17 +332,19 @@ def render_table(rows: list[Row], current: int, status_line: str, threshold: flo
         if r.status == "Fragment" and r.detail:
             status += f" ({r.detail})"
         table.add_row(name_cell(r, threshold), str(r.score), value_cell(r, threshold),
-                      status, analysis_text(r), style=STATUS_STYLE.get(r.status, ""))
+                      status, Text.from_markup(analysis_text(r)), style=STATUS_STYLE.get(r.status, ""))
 
     done = sum(r.status not in ("Pending", "Checking") for r in rows)
     counts = {s: sum(r.status == s for r in rows)
-              for s in ("Available", "Fragment", "Taken", "Taken (User)", "Taken (Channel)")}
+              for s in ("Available", "Fragment", "Taken", "Taken (User)", "Taken (Channel)",
+                        "Reserved", "Invalid")}
     footer = Text.assemble(
         (f"Проверено {done}/{len(rows)}  ", "bold"),
         (f"свободно {counts['Available']}  ", "green"),
         (f"Fragment {counts['Fragment']}  ", "magenta"),
         (f"юзеры {counts['Taken (User)']}  ", "red"),
         (f"каналы {counts['Taken (Channel)']}  ", "yellow"),
+        (f"резерв {counts['Reserved']}  invalid {counts['Invalid']}  ", "yellow"),
         (f"прочее {counts['Taken']}   ", "red"),
         (status_line, "cyan"),
     )
@@ -300,9 +357,12 @@ def save_results(rows: list[Row], results_dir: str) -> Path:
     path = folder / f"results_{datetime.now():%Y-%m-%d_%H%M%S}.csv"
     with path.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
-        writer.writerow(["username", "score", "value_ton", "status", "analysis", "fragment_hint", "kind", "link"])
+        # Прежние колонки на прежних местах; новые (detail, roots, breakdown) — в конце.
+        writer.writerow(["username", "score", "value_ton", "status", "analysis", "fragment_hint", "kind",
+                         "link", "detail", "roots", "breakdown"])
         for r in rows:
-            writer.writerow([r.username, r.score, r.value, r.status, r.analysis, r.hint, r.kind, r.link])
+            writer.writerow([r.username, r.score, r.value, r.status, r.analysis, r.hint, r.kind, r.link,
+                             r.detail, "+".join(r.roots), r.breakdown])
     return path
 
 
@@ -322,7 +382,7 @@ def beep() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Проверка в Telegram (логика checker.py не менялась)
+# Проверка в Telegram (кэш, прокси, FloodWait и паузы — в checker.py, без изменений)
 # ---------------------------------------------------------------------------
 async def run_checks(rows: list[Row], params: RunParams, cfg: Config, db: FragmentDB) -> None:
     # Импорт здесь, чтобы dry-run работал даже без telethon.
@@ -376,18 +436,64 @@ def show_summary(rows: list[Row], threshold: float) -> None:
     table.add_column("Analysis", overflow="fold")
     for r in found:
         table.add_row(name_cell(r, threshold), str(r.score), value_cell(r, threshold),
-                      r.status, analysis_text(r), style=STATUS_STYLE[r.status])
+                      r.status, Text.from_markup(analysis_text(r)), style=STATUS_STYLE[r.status])
     console.print(table)
 
 
-def update_gene_pool(pool: GenePool, rows: list[Row], dry_run: bool) -> int:
+def update_gene_pool(pool: GenePool, rows: list[Row], dry_run: bool, min_value: float) -> int:
     """
-    Пополняет генофонд проверенными никами. GenePool.qualifies() пропускает только
-    Available и Taken (Channel) со скором > 90. В dry-run статусов нет — пул не меняется.
+    Пополняет генофонд: только свободные ники (Available) со скором >= POOL_MIN_SCORE
+    и оценкой >= min_value TON. В dry-run статусов нет — пул не меняется.
     """
     if dry_run:
         return 0
-    return pool.add_many([(r.username, r.score, r.value, r.status) for r in rows])
+    keep = [(r.username, r.score, r.value, r.status) for r in rows
+            if r.status == "Available" and r.score >= POOL_MIN_SCORE and r.value >= min_value]
+    return pool.add_many(keep)
+
+
+def record_history(history: NameHistory, rows: list[Row]) -> int:
+    """Пишет результат каждой реальной проверки в name_history (основа обучения)."""
+    done = 0
+    for r in rows:
+        if r.status in ("Pending", "Checking"):
+            continue
+        history.record(HistoryRecord(r.username, r.kind, r.roots, r.status, r.score, r.value, r.detail))
+        done += 1
+    return done
+
+
+def show_report(rows: list[Row], dropped: Counter, threshold: float, dry_run: bool) -> None:
+    """Итог прогона: доля Available по стратегиям, отсев до проверки, топ-10 находок."""
+    table = Table(title="Отчет прогона", header_style="bold")
+    table.add_column("Стратегия")
+    table.add_column("Проверено", justify="right")
+    table.add_column("Свободно", justify="right")
+    table.add_column("Доля", justify="right")
+    checked = [r for r in rows if r.status not in ("Pending", "Checking")]
+    for kind in sorted({r.kind for r in rows}):
+        group = [r for r in checked if r.kind == kind]
+        free = sum(r.status == "Available" for r in group)
+        share = f"{free / len(group):.0%}" if group else "—"
+        table.add_row(kind, str(len(group)), str(free), share)
+    if not dry_run:
+        console.print(table)
+
+    if dropped:
+        lines = ", ".join(f"{reason}: {n}" for reason, n in dropped.most_common())
+        console.print(Panel.fit(f"Отсеяно до проверки: [bold]{sum(dropped.values())}[/]\n{lines}",
+                                title="Сэкономлено запросов к Telegram"))
+
+    found = sorted((r for r in rows if r.status == "Available"), key=lambda r: -r.value)[:10]
+    if found:
+        top = Table(title="Топ-10 свободных по стоимости", header_style="bold")
+        top.add_column("Username", no_wrap=True)
+        top.add_column("Value (TON)", justify="right")
+        top.add_column("Score", justify="right")
+        top.add_column("Стратегия")
+        for r in found:
+            top.add_row(name_cell(r, threshold), value_cell(r, threshold), str(r.score), r.kind)
+        console.print(top)
 
 
 # ---------------------------------------------------------------------------
@@ -406,17 +512,27 @@ def main() -> None:
 
     db = FragmentDB(cfg.db_path, cfg.dictionary_dir)
     pool = GenePool(cfg.db_path)
+    history = NameHistory(cfg.db_path)
     try:
         console.print(f"[dim]Fragment: {db.ensure_data(cfg.fragment_data_dir)}[/]")
+        if params.reset_history:
+            history.reset()
+            console.print("[yellow]История проверок сброшена.[/]")
+        # Проданные и выставленные на Fragment ники — сразу в черный список.
+        synced = history.sync_fragment(db.dataframe()["username"])
+        if synced:
+            console.print(f"[dim]Черный список: +{synced} ников с Fragment[/]")
         valuator = Valuator(db)
         analyzer = Analyzer(db, valuator)
-        removed = pool.prune()     # записи старых версий (непроверенные, заняты юзерами)
+        removed = pool.prune()     # записи старых версий (непроверенные, занятые)
         if removed:
-            console.print(f"[dim]Генофонд: убрано {removed} непроверенных/занятых юзерами ников[/]")
+            console.print(f"[dim]Генофонд: убрано {removed} непроверенных/занятых ников[/]")
 
-        rows = build_rows(params, cfg, db, analyzer, pool)
+        rows, dropped = build_rows(params, cfg, db, analyzer, pool, history)
         if not rows:
-            console.print("[red]После отсева ничего не осталось — снизь минимальный скор.[/]")
+            console.print("[red]После отсева ничего не осталось — снизь минимальный скор "
+                          "или увеличь количество генераций.[/]")
+            show_report(rows, dropped, cfg.gold_threshold, True)
             return
 
         if params.dry_run:
@@ -431,13 +547,17 @@ def main() -> None:
                 pass
             show_summary(rows, cfg.gold_threshold)
 
-        added = update_gene_pool(pool, rows, params.dry_run)
+        recorded = 0 if params.dry_run else record_history(history, rows)
+        added = update_gene_pool(pool, rows, params.dry_run, params.min_value)
         path = save_results(rows, cfg.results_dir)
+        show_report(rows, dropped, cfg.gold_threshold, params.dry_run)
         pool_note = "dry-run, без изменений" if params.dry_run else f"+{added}"
-        console.print(f"Генофонд: {pool_note} (всего {pool.count()})  ·  результаты: [bold]{path}[/]")
+        console.print(f"Генофонд: {pool_note} (всего {pool.count()})  ·  история: +{recorded}  ·  "
+                      f"результаты: [bold]{path}[/]")
     except KeyboardInterrupt:
         console.print("\n[yellow]Прервано.[/]")
     finally:
+        history.close()
         pool.close()
         db.close()
 

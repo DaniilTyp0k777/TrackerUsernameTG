@@ -25,6 +25,9 @@ BASE_WORDS: dict[str, list[str]] = {
         "super", "pure", "cold", "bold", "calm", "grim", "sly", "odd", "red", "blue",
         "black", "white", "frost", "ember", "spark", "light", "rain", "cloud",
         "magic", "royal", "silk", "venom", "steel", "crown", "sword", "arrow",
+        # Слова-аффиксы генератора: без них aether+born или pay+guru не разбирались бы на слова.
+        "born", "smith", "gate", "real", "fall", "guru", "lore", "deals", "wing",
+        "verse", "mark", "get", "base", "craft",
     ],
     "it": [
         "code", "dev", "hack", "hacker", "byte", "bit", "data", "stack", "node",

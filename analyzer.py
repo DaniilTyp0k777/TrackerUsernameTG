@@ -1,13 +1,17 @@
 """
 analyzer.py — глубокий анализ юзернейма: смысл, фонетика, визуальная чистота.
 
-Итоговый балл 0-100 складывается из пяти частей:
+Итоговый балл 0-100 складывается из частей (разбивка — UsernameAnalysis.parts,
+короткая строка — breakdown_text):
 
     длина        0-15   короткие дороже (5 символов — максимум)
-    Fragment     0-10   насколько похожие ники дорого продавались (fragment_sales)
+    ликвидность  0-20   liquidity_points: ранги цен и число продаж похожих ников на
+                        Fragment (по корню, категории, длине) — калибровка по квантилям,
+                        а не по абсолютным ценам, потому что выборка топовых аукционов
+                        смещена вверх
     семантика    0-35   analyze_semantics: реальные корни, тематика, сочетаемость
-    фонетика     0-25   analyze_phonetics: 3+ согласные подряд, чередование
-    визуал       0-15   analyze_visuals: путаница rn/m, l/1, o/0, повторы
+    фонетика     0-20   analyze_phonetics (0-25) x 0.8: 3+ согласные подряд, чередование
+    визуал       0-10   analyze_visuals (0-15) x 2/3: путаница rn/m, l/1, o/0, повторы
     штраф        до -33 analyze_predictability: банальный суффикс (X+bot/box/ai/pay/dev)
                         -25, заезженный корень (встречается в корпусе > 10 раз) -4 каждый
 
@@ -99,6 +103,7 @@ class Analyzer:
             self._base_corpus += list(db.dataframe()["username"])
         self.root_counts: dict[str, int] = {}
         self.set_corpus([])
+        self._build_liquidity()
 
     def set_corpus(self, extra_names: list[str]) -> None:
         """Пересчитывает частоту корней с учетом генофонда и свежей пачки ников."""
@@ -279,15 +284,66 @@ class Analyzer:
         table = {5: 15, 6: 13, 7: 11, 8: 9, 9: 7, 10: 5, 11: 3, 12: 2}
         return float(table.get(len(username), 15 if len(username) < 5 else 1))
 
-    def fragment_points(self, valuation) -> tuple[float, str]:
-        """0-10: близость к дорогим продажам Fragment (по аналогу из valuation)."""
+    def fragment_hint(self, valuation) -> str:
+        """Похожая продажа на Fragment для отчета (из valuation)."""
         comp = getattr(valuation, "comparable", None)
-        if comp is None:
+        if comp is None or comp.relation == "точное совпадение":
+            return ""
+        return comp.describe()
+
+    # ------------------------------------------------------------------
+    # 5. Ликвидность (калибровка по рангам продаж Fragment)
+    # ------------------------------------------------------------------
+    def _build_liquidity(self) -> None:
+        """
+        Выборка Fragment — топовые аукционы, абсолютные цены смещены вверх. Поэтому
+        используем ранги: перцентиль цены каждой продажи (0..1) внутри выборки и
+        число продаж с тем же корнем / категорией / длиной (спрос).
+        """
+        self._liq_root: dict[str, list[float]] = {}
+        self._liq_cat: dict[str, list[float]] = {}
+        self._liq_len: dict[int, list[float]] = {}
+        if self.db is None:
+            return
+        sold = self.db.sold()
+        if sold.empty:
+            return
+        pct = sold["price_ton"].rank(pct=True)
+        for name, p in zip(sold["username"], pct):
+            roots, cov = self.segment(re.sub(r"[^a-z]", "", name))
+            if cov < 1.0:
+                roots = []
+            for r in set(roots):
+                self._liq_root.setdefault(r, []).append(float(p))
+            for c in {self.category.get(r, "other") for r in roots} or {"other"}:
+                self._liq_cat.setdefault(c, []).append(float(p))
+            self._liq_len.setdefault(len(name), []).append(float(p))
+
+    def liquidity_points(self, name: str, roots: list[str]) -> tuple[float, str]:
+        """
+        0-20: насколько такие ники продаются (не «красота»).
+          * качество (0-10): средний перцентиль цены продаж с тем же корнем (вес 0.5),
+            той же категорией (0.3) и той же длиной (0.2);
+          * спрос (0-10): сколько продаж у корней и категорий ника (лог-шкала, 20+ = максимум).
+        """
+        if not getattr(self, "_liq_len", None):
             return 0.0, ""
-        price_factor = min(1.0, math.log10(max(comp.price_ton, 10)) / 6)   # 1M TON = 1.0
-        points = 10 * min(1.0, comp.relevance * 1.5) * price_factor
-        hint = comp.describe() if comp.relation != "точное совпадение" else ""
-        return round(points, 1), hint
+        cats = {self.category.get(r, "other") for r in roots} or {"other"}
+        root_p = [p for r in roots for p in self._liq_root.get(r, [])]
+        cat_p = [p for c in cats for p in self._liq_cat.get(c, [])]
+        len_p = self._liq_len.get(len(name), [])
+
+        parts, weights = [], []
+        for values, w in ((root_p, 0.5), (cat_p, 0.3), (len_p, 0.2)):
+            if values:
+                parts.append(sum(values) / len(values) * w)
+                weights.append(w)
+        quality = sum(parts) / sum(weights) if weights else 0.0
+        demand_n = len(root_p) + 0.2 * len(cat_p)
+        demand = min(1.0, math.log1p(demand_n) / math.log1p(20))
+        points = round(10 * quality + 10 * demand, 1)
+        note = f"спрос {len(root_p)} прод." if root_p else ""
+        return points, note
 
     # ------------------------------------------------------------------
     # 4. Предсказуемость (штраф)
@@ -322,20 +378,22 @@ class Analyzer:
         pred = self.analyze_predictability(name, roots)
 
         valuation = self.valuator.estimate(name) if self.valuator else None
-        frag, hint = self.fragment_points(valuation)
+        hint = self.fragment_hint(valuation)
+        liq, liq_note = self.liquidity_points(name, roots)
+        # Веса: длина 15 + ликвидность 20 + семантика 35 + фонетика 20 + визуал 10 = 100.
         parts = {
             "length": self.length_points(name),
-            "fragment": frag,
+            "liquidity": liq,
             "semantics": sem.score,
-            "phonetics": pho.score,
-            "visuals": vis.score,
+            "phonetics": round(pho.score * 0.8, 1),
+            "visuals": round(vis.score * 2 / 3, 1),
             "predictability": pred.score,
         }
         score = int(round(max(0.0, min(100.0, sum(parts.values())))))
 
         head = "+".join(roots) if roots else "—"
         # Штраф за банальность показываем первым — это главное объяснение низкого балла.
-        notes = pred.notes + sem.notes + pho.notes + vis.notes
+        notes = pred.notes + ([liq_note] if liq_note else []) + sem.notes + pho.notes + vis.notes
         report = " · ".join([head] + notes[:4])
         value = valuation.value_ton if valuation else 0.0
         return UsernameAnalysis(name, score, value, parts, report, hint)
@@ -352,6 +410,13 @@ def _get() -> Analyzer:
     if _default is None:
         _default = Analyzer()
     return _default
+
+
+def breakdown_text(parts: dict[str, float]) -> str:
+    """Короткая разбивка скора для отладки: L15 Lq12 S32 P18 V10 B-25."""
+    labels = (("length", "L"), ("liquidity", "Lq"), ("semantics", "S"),
+              ("phonetics", "P"), ("visuals", "V"), ("predictability", "B"))
+    return " ".join(f"{short}{parts.get(key, 0):g}" for key, short in labels)
 
 
 def analyze_semantics(username: str) -> PartResult:
