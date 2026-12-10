@@ -55,7 +55,7 @@ STATUS_STYLE = {
 }
 GOLD = "bold gold1"          # ник дороже cfg.gold_threshold (по умолчанию 50 TON)
 MAX_LENGTH = 32              # предел Telegram
-PENDING_FILE = "pending.txt"  # непроверенные кандидаты — проверятся в следующий запуск
+PENDING_FILE = "pending.txt"  # имя файла для сообщений; путь — cfg.pending_file (от папки проекта)
 PENDING_MAX = 2000
 POOL_MIN_SCORE = 70          # порог скора для генофонда (вместе с порогом стоимости из вопросов)
 CANDIDATE_FACTOR = 5         # кандидатов после фильтров — в 5 раз больше партии
@@ -232,7 +232,7 @@ def ask_params() -> RunParams:
 # ---------------------------------------------------------------------------
 # Генерация, анализ, отбор
 # ---------------------------------------------------------------------------
-def load_pending(path: str = PENDING_FILE) -> list[Candidate]:
+def load_pending(path: str) -> list[Candidate]:
     """Кандидаты, которые не успели проверить в прошлый раз (username,kind)."""
     file = Path(path)
     if not file.exists():
@@ -245,7 +245,7 @@ def load_pending(path: str = PENDING_FILE) -> list[Candidate]:
     return out
 
 
-def save_pending(rows: list[Row], path: str = PENDING_FILE) -> int:
+def save_pending(rows: list[Row], path: str) -> int:
     """Сохраняет непроверенные ники (лучшие первыми); файл перезаписывается каждый запуск."""
     seen: set[str] = set()
     lines = []
@@ -358,10 +358,10 @@ def build_rows(params: RunParams, cfg: Config, db: FragmentDB, analyzer: Analyze
                                     length_target=params.length_target)
 
     # Непроверенные с прошлого запуска участвуют в ранжировании наравне с новыми.
-    pending = load_pending()
+    pending = load_pending(cfg.pending_file)
     if pending:
         consume(pending)
-        console.print(f"[dim]{PENDING_FILE}: {len(pending)} ников с прошлого запуска[/]")
+        console.print(f"[dim]{cfg.pending_file}: {len(pending)} ников с прошлого запуска[/]")
 
     need = CANDIDATE_FACTOR * params.top_check
     with console.status(f"Генерирую ников (генофонд: {pool.count()} особей)..."):
@@ -529,7 +529,9 @@ async def run_checks(rows: list[Row], params: RunParams, cfg: Config, db: Fragme
     from smart_checker import SmartChecker
 
     cfg.validate()
-    view = RunView(total=len(rows), limit=cfg.max_checks_per_run, threshold=cfg.gold_threshold)
+    view = RunView(total=len(rows), limit=cfg.max_checks_per_run, threshold=cfg.gold_threshold,
+                   found_path=writer.path.with_name(writer.path.name.replace("results_", "found_")
+                                                    .replace(".csv", ".txt")))
     checker = SmartChecker(
         cfg,
         CheckCache(cfg.db_path),
@@ -748,7 +750,7 @@ def main() -> None:
                               f"остальные — в {PENDING_FILE}.[/]")
             # Сначала pending.txt со ВСЕМИ кандидатами: даже при аварии ничего не потеряется
             # (уже проверенные при следующем запуске отсеет черный список истории).
-            save_pending(rows + rest)
+            save_pending(rows + rest, cfg.pending_file)
             writer = ResultWriter(cfg.results_dir)
             try:
                 asyncio.run(run_checks(rows, params, cfg, db, history, writer))
@@ -764,8 +766,8 @@ def main() -> None:
                     if row.status == "Checking":
                         row.status = "Pending"
                 unchecked = [r for r in rows if r.status == "Pending"]
-                saved = save_pending(unchecked + rest)
-                console.print(f"[dim]{PENDING_FILE}: {saved} ников на следующий запуск[/]")
+                saved = save_pending(unchecked + rest, cfg.pending_file)
+                console.print(f"[dim]{cfg.pending_file}: {saved} ников на следующий запуск[/]")
             show_summary(rows, cfg.gold_threshold)
             rows = [r for r in rows if r.status != "Pending"]
 

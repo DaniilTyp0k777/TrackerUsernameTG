@@ -55,6 +55,8 @@ class Config:
     fragment_data_dir: str = "fragment_data"
     # Ники дороже этого порога (TON) подсвечиваются золотым.
     gold_threshold: float = 50.0
+    # Непроверенные кандидаты (проверятся в следующий запуск). Путь — от папки проекта.
+    pending_file: str = "pending.txt"
     # Откуда загружен конфиг (заполняет load_config; для диагностики).
     config_source: str = ""
 
@@ -99,7 +101,7 @@ def load_config(path: str | Path = "config.json") -> Config:
     # (пустая история, «0 проверок») и новую сессию Telegram.
     base = file.resolve().parent if file.exists() else PROJECT_ROOT
     cfg.config_source = str(file.resolve()) if file.exists() else "(нет config.json — значения по умолчанию)"
-    for name in ("db_path", "results_dir", "dictionary_dir", "fragment_data_dir"):
+    for name in ("db_path", "results_dir", "dictionary_dir", "fragment_data_dir", "pending_file"):
         setattr(cfg, name, _anchor(getattr(cfg, name), base))
     cfg.sessions = [_anchor(s, base) for s in cfg.sessions]
 
