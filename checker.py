@@ -346,16 +346,17 @@ class AccountSlot:
                 connection_retries=2,
                 timeout=20,
             )
+            self.client = client          # чтобы закрыть соединение и при FloodWait на входе
             try:
                 await client.connect()
                 if not await client.is_user_authorized():
                     await client.start()  # интерактивный вход: телефон + код (+ 2FA)
-                self.client = client
                 return
             except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
                 last_error = exc
                 self.pool.mark_bad(self.proxy)
                 await client.disconnect()
+                self.client = None
         raise RuntimeError(f"[{self.name}] не удалось подключиться: {last_error}")
 
     async def reconnect(self) -> None:
@@ -553,8 +554,28 @@ class UsernameChecker:
         if len(self.slots) > 1:
             self.on_status(f"используется только {self.slot.name}; остальные sessions игнорируются")
         self.connection = "подключение..."
-        await self.slot.connect()
+        await self._connect_guarded(self.slot.connect)
         self.connection = f"подключено ({self.slot.name})"
+
+    async def _connect_guarded(self, connect) -> None:
+        """
+        Подключение / авторизация / переподключение. FloodWait здесь (connect,
+        is_user_authorized, вход по коду) обрабатывается так же, как в _rpc:
+        время окончания -> SQLite, соединение закрывается, дальше запросов нет.
+        """
+        try:
+            await connect()
+        except errors.FloodWaitError as exc:
+            until = self.cache.set_flood(exc.seconds)
+            self.connection = f"FloodWait при подключении, до {until:%d.%m %H:%M:%S}"
+            self.stopped = FloodWaitStop(exc.seconds, until)
+            client = self.slot.client
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001 — уже останавливаемся
+                    pass
+            raise self.stopped from exc
 
     async def close(self) -> None:
         await self.slot.disconnect()
@@ -620,7 +641,7 @@ class UsernameChecker:
                 raise self.stopped from exc
             self.connection = "переподключение..."
             try:
-                await slot.reconnect()
+                await self._connect_guarded(slot.reconnect)
                 self.connection = f"подключено ({slot.name})"
             except RuntimeError as rexc:
                 self.connection = "нет связи"
