@@ -9,14 +9,19 @@ live_view.py — экран проверки для rich Live.
      Reserved, Error, стоп-лист, запросы к Telegram / лимит.
   2. Состояние: текущий ник, пауза/перекур с обратным отсчетом, FloodWait,
      подключение.
-  3. Available — ВСЕ найденные за прогон, не исчезают до конца.
-  4. Fragment — ник, состояние лота, ставка/цена, ссылка.
+  3. Available — ВСЕ найденные за прогон, не исчезают до конца: последние
+     FOUND_DETAIL — подробной таблицей, а полный список всегда виден компактной
+     строкой «@ник цена · @ник цена · ...». Каждая находка сразу дописывается в
+     файл found_<время>.txt (путь — в заголовке блока): его можно открыть в любой
+     момент, даже если терминал маленький.
+  4. Fragment — ник, состояние лота, ставка/цена, ссылка (так же: таблица + полный список).
   5. Последние проверенные (короткая лента).
 """
 from __future__ import annotations
 
 from collections import Counter, deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Optional
 
 from rich.console import Group
@@ -25,7 +30,7 @@ from rich.table import Table
 from rich.text import Text
 
 RECENT_SIZE = 8
-FOUND_LIMIT = 30          # строк в блоке; остальное — счетчик «+N» (все будут в итоговой таблице)
+FOUND_DETAIL = 12         # подробных строк в блоке; полный список — компактной строкой ниже
 COUNTED = ("Available", "Fragment", "Taken", "Taken (Local)", "Taken (User)", "Taken (Channel)",
            "Invalid", "Reserved", "Error")
 
@@ -58,6 +63,14 @@ class RunView:
     available: list[Found] = field(default_factory=list)
     fragment: list[Found] = field(default_factory=list)
     recent: deque = field(default_factory=lambda: deque(maxlen=RECENT_SIZE))
+    found_path: Optional[Path] = None   # файл со ВСЕМИ находками (дописывается сразу)
+
+    def _log_found(self, status: str, item: "Found") -> None:
+        if self.found_path is None:
+            return
+        line = f"{status}\t@{item.username}\t{item.value:g} TON\t{item.state}\t{item.price}\t{item.link}\n"
+        with self.found_path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
 
     def add(self, username: str, status: str, value: float, score: int, link: str,
             detail: str = "", fragment_state: str = "", fragment_price: str = "",
@@ -66,8 +79,10 @@ class RunView:
         item = Found(username, value, score, link, fragment_state, fragment_price, detail)
         if status == "Available":
             self.available.append(item)
+            self._log_found(status, item)
         elif status == "Fragment":
             self.fragment.append(item)
+            self._log_found(status, item)
         self.recent.appendleft((username, status + (" [кэш]" if cached else ""), detail))
 
     @property
@@ -111,15 +126,18 @@ class RunView:
         table.add_column("Value (TON)", justify="right")
         table.add_column("Score", justify="right")
         table.add_column("Ссылка", overflow="fold")
-        shown = self.available[-FOUND_LIMIT:]
+        shown = self.available[-FOUND_DETAIL:]
         for f in shown:
             gold = f.value > self.threshold
             table.add_row(Text(f"@{f.username}" + (" ★" if gold else ""), style="bold gold1" if gold else "bold green"),
                           f"{f.value:g}", str(f.score), f.link)
-        hidden = len(self.available) - len(shown)
-        title = f"Available — {len(self.available)}" + (f" (показаны последние {len(shown)})" if hidden else "")
-        body = table if self.available else Text("пока нет", style="dim")
-        return Panel(body, title=title, border_style="green")
+        if not self.available:
+            body = Text("пока нет", style="dim")
+        elif len(self.available) > len(shown):
+            body = Group(table, self._all_names(self.available, "green"))
+        else:
+            body = table
+        return Panel(body, title=self._title("Available", self.available), border_style="green")
 
     def _fragment(self) -> Panel:
         table = Table(expand=True, show_edge=False, header_style="bold magenta")
@@ -127,13 +145,30 @@ class RunView:
         table.add_column("Состояние")
         table.add_column("Ставка / цена, TON", justify="right")
         table.add_column("Ссылка", overflow="fold")
-        shown = self.fragment[-FOUND_LIMIT:]
+        shown = self.fragment[-FOUND_DETAIL:]
         for f in shown:
             table.add_row(f"@{f.username}", _fragment_label(f.state), f.price or "—",
                           f"https://fragment.com/username/{f.username}")
-        title = f"Fragment (не бесплатно) — {len(self.fragment)}"
-        body = table if self.fragment else Text("пока нет", style="dim")
-        return Panel(body, title=title, border_style="magenta")
+        if not self.fragment:
+            body = Text("пока нет", style="dim")
+        elif len(self.fragment) > len(shown):
+            body = Group(table, self._all_names(self.fragment, "magenta"))
+        else:
+            body = table
+        return Panel(body, title=self._title("Fragment (не бесплатно)", self.fragment), border_style="magenta")
+
+    def _title(self, name: str, items: list) -> str:
+        title = f"{name} — {len(items)}"
+        if self.found_path is not None:
+            title += f" · полный список: {self.found_path}"
+        return title
+
+    @staticmethod
+    def _all_names(items: list, style: str) -> Text:
+        """Все находки одной строкой с переносом: ничего не скрывается."""
+        text = Text(f"Все {len(items)}: ", style="bold")
+        text.append(" · ".join(f"@{f.username} {f.price or f'{f.value:g}'}" for f in items), style=style)
+        return text
 
     def _recent(self) -> Panel:
         table = Table(expand=True, show_edge=False, show_header=False)
