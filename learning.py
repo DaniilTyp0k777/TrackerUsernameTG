@@ -36,7 +36,8 @@ from wordlists import ACRONYMS, HEAD_WORDS, RARE_CATEGORIES, TAIL_WORDS
 
 # Статусы, после которых ник больше никогда не генерируется и не проверяется.
 BLACKLIST_STATUSES = {
-    "Taken", "Taken (User)", "Taken (Channel)", "Reserved", "Invalid", "Fragment", "Sold",
+    "Taken", "Taken (User)", "Taken (Channel)", "Taken (Local)", "Reserved", "Invalid",
+    "Fragment", "Sold",
 }
 FOUND_STATUS = "Available"          # уже найден — повторно не проверяем
 RETRY_STATUSES = {"Error"}          # перепроверяем
