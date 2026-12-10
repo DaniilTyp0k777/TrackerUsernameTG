@@ -74,13 +74,20 @@ class ModelReport:
     auc: float = 0.0
     free_rate: float = 0.0
     note: str = ""
+    n_checked: int = 0       # реальных проверок в name_history (источник обучения)
+    n_free: int = 0          # из них свободных
+    n_fragment: int = 0      # ников Fragment (заведомо заняты)
+
+    def source(self) -> str:
+        return (f"источник: name_history — {self.n_checked} проверок ({self.n_free} свободных), "
+                f"Fragment — {self.n_fragment}")
 
     def text(self) -> str:
         if not self.ready:
-            return f"P(free): эвристика по корням ({self.note})"
+            return f"P(free): не рассчитывается — {self.note}; {self.source()}"
         return (f"P(free): логистическая регрессия, hold-out {self.n_test} ников — "
                 f"accuracy {self.accuracy:.0%} (всегда «занят»: {self.baseline:.0%}), "
-                f"AUC {self.auc:.2f}, обучение на {self.n_train}")
+                f"AUC {self.auc:.2f}, обучение на {self.n_train}; {self.source()}")
 
 
 @dataclass
@@ -248,9 +255,13 @@ class FreeModel:
         z = (np.array(vec) - self.mu) / self.sd
         return float(1 / (1 + math.exp(-float(z @ self.w + self.b))))
 
-    def predict(self, name: str, kind: str, roots: list[str]) -> float:
+    def predict(self, name: str, kind: str, roots: list[str]) -> Optional[float]:
+        """
+        P(free) или None, если модель не обучена (мало истории) и запасной функции нет:
+        прогноз не придумываем — main.py ранжирует такие ники по стоимости и скору.
+        """
         if self.w is None:
-            return self.fallback(name, kind, roots) if self.fallback else self.f.prior
+            return self.fallback(name, kind, roots) if self.fallback else None
         return self._predict_vec(self.f.vector(name, kind, roots))
 
     def top_features(self, n: int = 5) -> list[tuple[str, float]]:
@@ -306,7 +317,11 @@ def build_model(history, db, analyzer, qfilter, fallback=None) -> FreeModel:
         tails=getattr(qfilter, "tails", set()),
     )
     model = FreeModel(featurizer, fallback)
-    model.fit(samples_from_history(history.training_rows(), names, qfilter.roots))
+    samples = samples_from_history(history.training_rows(), names, qfilter.roots)
+    report = model.fit(samples)
+    checked = [x for x in samples if x.checked]
+    report.n_checked, report.n_free = len(checked), sum(x.label for x in checked)
+    report.n_fragment = len(samples) - len(checked)
     return model
 
 
