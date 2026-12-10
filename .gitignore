@@ -5,6 +5,7 @@ sessions/
 *.session-journal
 data/
 results/
+pending.txt
 
 # Python
 __pycache__/

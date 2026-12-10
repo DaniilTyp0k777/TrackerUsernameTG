@@ -29,7 +29,7 @@ from rich.text import Text
 from analyzer import Analyzer, breakdown_text
 from config import Config, load_config
 from fragment_data import FragmentDB, format_ton
-from generator import MIN_LENGTH, GenePool, UsernameGenerator
+from generator import MIN_LENGTH, Candidate, GenePool, UsernameGenerator
 from learning import (DEFAULT_LENGTH_TARGET, HistoryRecord, NameHistory, QualityConfig,
                       QualityFilter, RootStats, StrategyAllocator, fragment_seeds,
                       prefilter_invalid, weak_strategies)
@@ -47,12 +47,15 @@ STATUS_STYLE = {
     "Taken": "red",
     "Taken (User)": "red",          # реальный конкурент
     "Taken (Channel)": "yellow",    # висит на канале/группе
+    "Taken (Local)": "dim red",     # стоп-лист: запрос к Telegram не тратили
     "Reserved": "dim yellow",       # резерв Telegram
     "Invalid": "dim yellow",
     "Error": "bold yellow",
 }
 GOLD = "bold gold1"          # ник дороже cfg.gold_threshold (по умолчанию 50 TON)
 MAX_LENGTH = 32              # предел Telegram
+PENDING_FILE = "pending.txt"  # непроверенные кандидаты — проверятся в следующий запуск
+PENDING_MAX = 2000
 POOL_MIN_SCORE = 70          # порог скора для генофонда (вместе с порогом стоимости из вопросов)
 CANDIDATE_FACTOR = 5         # кандидатов после фильтров — в 5 раз больше партии
 MAX_GEN_ROUNDS = 6           # сколько раз догенерировать, если кандидатов не хватает
@@ -226,8 +229,34 @@ def ask_params() -> RunParams:
 # ---------------------------------------------------------------------------
 # Генерация, анализ, отбор
 # ---------------------------------------------------------------------------
+def load_pending(path: str = PENDING_FILE) -> list[Candidate]:
+    """Кандидаты, которые не успели проверить в прошлый раз (username,kind)."""
+    file = Path(path)
+    if not file.exists():
+        return []
+    out = []
+    for line in file.read_text(encoding="utf-8").splitlines():
+        name, _, kind = line.strip().partition(",")
+        if name and not name.startswith("#"):
+            out.append(Candidate(name.lower(), kind or "pending"))
+    return out
+
+
+def save_pending(rows: list[Row], path: str = PENDING_FILE) -> int:
+    """Сохраняет непроверенные ники (лучшие первыми); файл перезаписывается каждый запуск."""
+    seen: set[str] = set()
+    lines = []
+    for r in rows:
+        if r.username not in seen:
+            seen.add(r.username)
+            lines.append(f"{r.username},{r.kind}")
+    lines = lines[:PENDING_MAX]
+    Path(path).write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return len(lines)
+
+
 def build_rows(params: RunParams, cfg: Config, db: FragmentDB, analyzer: Analyzer,
-               pool: GenePool, history: NameHistory) -> tuple[list[Row], Counter, ModelReport]:
+               pool: GenePool, history: NameHistory) -> tuple[list[Row], Counter, ModelReport, list[Row]]:
     """
     Генерация (x5 от партии) -> отсев до Telegram (черный список, предфильтр Invalid,
     фильтр качества, порог скора) -> ранжирование по P(free) x стоимость -> партия
@@ -321,6 +350,12 @@ def build_rows(params: RunParams, cfg: Config, db: FragmentDB, analyzer: Analyze
                                     name_of=lambda r: r.username, kind_of=lambda r: r.kind,
                                     length_target=params.length_target)
 
+    # Непроверенные с прошлого запуска участвуют в ранжировании наравне с новыми.
+    pending = load_pending()
+    if pending:
+        consume(pending)
+        console.print(f"[dim]{PENDING_FILE}: {len(pending)} ников с прошлого запуска[/]")
+
     need = CANDIDATE_FACTOR * params.top_check
     with console.status(f"Генерирую ников (генофонд: {pool.count()} особей)..."):
         consume(gen.generate(params.count, mix))
@@ -365,7 +400,9 @@ def build_rows(params: RunParams, cfg: Config, db: FragmentDB, analyzer: Analyze
         + report.text() + ("" if stats else "  [dim](обучение выключено)[/]"),
         title="Результат генерации",
     ))
-    return top, dropped, report
+    chosen = {id(r) for r in top}
+    rest = [r for r in rows if id(r) not in chosen]     # уже отсортированы: лучшие первыми
+    return top, dropped, report, rest
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +466,7 @@ def render_table(rows: list[Row], current: int, status_line: str, threshold: flo
 
     done = sum(r.status not in ("Pending", "Checking") for r in rows)
     counts = {s: sum(r.status == s for r in rows)
-              for s in ("Available", "Fragment", "Taken", "Taken (User)", "Taken (Channel)",
+              for s in ("Available", "Fragment", "Taken", "Taken (User)", "Taken (Channel)", "Taken (Local)",
                         "Reserved", "Invalid")}
     footer = Text.assemble(
         (f"Проверено {done}/{len(rows)}  ", "bold"),
@@ -438,7 +475,7 @@ def render_table(rows: list[Row], current: int, status_line: str, threshold: flo
         (f"юзеры {counts['Taken (User)']}  ", "red"),
         (f"каналы {counts['Taken (Channel)']}  ", "yellow"),
         (f"резерв {counts['Reserved']}  invalid {counts['Invalid']}  ", "yellow"),
-        (f"прочее {counts['Taken']}   ", "red"),
+        (f"занято {counts['Taken']}  стоп-лист {counts['Taken (Local)']}   ", "red"),
         (status_line, "cyan"),
     )
     return Group(table, footer)
@@ -479,7 +516,7 @@ def beep() -> None:
 # ---------------------------------------------------------------------------
 async def run_checks(rows: list[Row], params: RunParams, cfg: Config, db: FragmentDB) -> None:
     # Импорт здесь, чтобы dry-run работал даже без telethon.
-    from checker import CheckCache
+    from checker import CheckCache, FloodWaitStop, RunLimitReached
     from smart_checker import SmartChecker
 
     cfg.validate()
@@ -509,9 +546,20 @@ async def run_checks(rows: list[Row], params: RunParams, cfg: Config, db: Fragme
                 if row.status == "Available":
                     asyncio.get_running_loop().run_in_executor(None, beep)
             state["status"] = "Готово"
+    except FloodWaitStop as exc:
+        # Бан длиннее часа: не ждем, а сохраняемся и выходим — аккаунт не трогаем.
+        console.print(f"[bold red][!] Telegram выдал бан на {exc.hours:.1f} часов. "
+                      "Аккаунт в безопасности. Ждем...[/]")
+        console.print("[yellow]Проверенное сохраняю в CSV, непроверенное — в pending.txt. "
+                      "Запусти снова, когда бан закончится.[/]")
+    except RunLimitReached as exc:
+        console.print(f"[yellow]{exc} — остальное в pending.txt.[/]")
     except (KeyboardInterrupt, asyncio.CancelledError):
         console.print("[yellow]Остановлено — сохраняю то, что успели проверить.[/]")
     finally:
+        for row in rows:
+            if row.status == "Checking":
+                row.status = "Pending"
         await checker.close()
 
 
@@ -643,7 +691,7 @@ def main() -> None:
         if seeded:
             console.print(f"[dim]Генофонд: +{seeded} сидов с Fragment ({', '.join(seeds[:6])}...)[/]")
 
-        rows, dropped, model_report = build_rows(params, cfg, db, analyzer, pool, history)
+        rows, dropped, model_report, rest = build_rows(params, cfg, db, analyzer, pool, history)
         if not rows:
             console.print("[red]После отсева ничего не осталось — снизь минимальный скор "
                           "или увеличь количество генераций.[/]")
@@ -653,6 +701,15 @@ def main() -> None:
         if params.dry_run:
             show_dry_run(rows, cfg.gold_threshold)
         else:
+            # Жесткий лимит за запуск: лучшие по P(free) x стоимость — в проверку,
+            # остальные — в pending.txt на следующий раз.
+            rows.sort(key=lambda r: (-r.p_free * r.value, -r.score, r.username))
+            limit = cfg.max_checks_per_run
+            if len(rows) > limit:
+                rest = rows[limit:] + rest
+                rows = rows[:limit]
+                console.print(f"[yellow]Лимит {limit} проверок за запуск: проверю топ-{limit}, "
+                              f"остальные — в {PENDING_FILE}.[/]")
             try:
                 asyncio.run(run_checks(rows, params, cfg, db))
             except ValueError as exc:           # не заполнен api_id / api_hash
@@ -661,6 +718,10 @@ def main() -> None:
             except KeyboardInterrupt:
                 pass
             show_summary(rows, cfg.gold_threshold)
+            unchecked = [r for r in rows if r.status == "Pending"]
+            saved = save_pending(unchecked + rest)
+            console.print(f"[dim]{PENDING_FILE}: {saved} ников на следующий запуск[/]")
+            rows = [r for r in rows if r.status != "Pending"]
 
         recorded = 0 if params.dry_run else record_history(history, rows)
         added = update_gene_pool(pool, rows, params.dry_run, params.min_value)

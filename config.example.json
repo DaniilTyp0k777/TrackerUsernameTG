@@ -1,14 +1,18 @@
 {
   "api_id": 1234567,
   "api_hash": "your_api_hash_from_my_telegram_org",
-  "sessions": ["sessions/main"],
-  "proxies": [
-    "socks5://user:password@1.2.3.4:1080",
-    "5.6.7.8:1080"
+  "sessions": [
+    "sessions/main"
   ],
-  "delay_min": 5,
-  "delay_max": 15,
+  "proxies": [],
+  "delay_min": 3,
+  "delay_max": 6,
+  "break_every": 20,
+  "break_min": 60,
+  "break_max": 120,
+  "max_checks_per_run": 150,
   "flood_extra_sleep": 10,
+  "flood_max_sleep": 3600,
   "fragment_check": true,
   "fragment_delay_min": 1,
   "fragment_delay_max": 3,
