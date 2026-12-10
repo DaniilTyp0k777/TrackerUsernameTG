@@ -32,6 +32,13 @@ BASE_WORDS: dict[str, list[str]] = {
         "net", "web", "api", "git", "cache", "proxy", "server", "neural", "quantum",
         "robot", "bot", "matrix", "binary", "syntax", "lambda", "vector", "crypt",
         "cipher", "token", "algo", "array", "loop", "async", "cloud", "docker",
+        "ai", "gpt", "llm", "model", "prompt", "agent", "dataset", "host",
+        "hosting", "domain", "domains", "email", "mail", "digital", "digit",
+        "online", "system", "network", "software", "startup", "studio", "devops",
+        "backend", "frontend", "browser", "app", "apps", "mobile", "smart",
+        "gadget", "chip", "laptop", "console", "terminal", "compiler", "github",
+        "gitlab", "security", "secure", "firewall", "vpn", "wifi", "core", "saas",
+        "bots", "chatbot", "openai", "chatgpt",
     ],
     "crypto": [
         "crypto", "coin", "chain", "block", "ledger", "wallet", "hodl", "pump",
@@ -39,6 +46,59 @@ BASE_WORDS: dict[str, list[str]] = {
         "swap", "yield", "miner", "hash", "ton", "gem", "degen", "ape", "lambo",
         "fomo", "based", "rekt", "airdrop", "vault", "trader", "rich", "cash",
         "money", "bank", "fund", "profit", "flip", "bitcoin", "solana",
+        "web", "dao", "dex", "dapp", "nfts", "meme", "memecoin", "shitcoin",
+        "altcoin", "tokens", "staking", "farm", "pool", "bridge", "oracle",
+        "layer", "onchain", "usdt", "usdc", "busd", "eth", "btc", "sol", "doge",
+        "dogecoin", "pepe", "shib", "tron", "gram", "toncoin", "jetton",
+        "metaverse", "meta", "mining", "holder", "moon", "rocket", "dump", "gems",
+        "presale", "launch", "signal", "signals", "trade", "trading", "exchange",
+        "escrow", "coinbase", "zcash", "huobi", "okex",
+    ],
+    # Реальные английские существительные: на Fragment дороже всего продаются
+    # именно настоящие слова (news, bank, game, pizza, hotels, ...).
+    "nouns": [
+        "news", "game", "chat", "home", "life", "love", "city", "world", "land",
+        "house", "store", "shop", "market", "trade", "deal", "offer", "price",
+        "sale", "sales", "club", "team", "crew", "army", "camp", "school", "media",
+        "music", "radio", "video", "videos", "photo", "film", "movie", "story",
+        "book", "art", "design", "style", "fashion", "beauty", "food", "pizza",
+        "coffee", "cafe", "chef", "travel", "travels", "trip", "tour", "hotel",
+        "hotels", "beach", "island", "airport", "plane", "car", "cars", "bike",
+        "sport", "sports", "golf", "chess", "poker", "dice", "slot", "slots",
+        "lottery", "jackpot", "casino", "bet", "bets", "betting", "goal", "score",
+        "scores", "match", "ticket", "tickets", "event", "events", "party",
+        "dance", "gift", "gifts", "box", "card", "message", "link", "point",
+        "plus", "start", "first", "best", "top", "fast", "easy", "free", "open",
+        "secret", "mystery", "hope", "faith", "soul", "mind", "idea", "genius",
+        "karma", "luck", "fortune", "empire", "kingdom", "castle", "tower",
+        "port", "harbor", "garden", "forest", "river", "ocean", "sea", "planet",
+        "mars", "earth", "space", "galaxy", "time", "clock", "date", "family",
+        "kids", "baby", "girl", "boy", "woman", "man", "human", "people", "friend",
+        "doctor", "lawyer", "police", "court", "union", "health", "care",
+        "fitness", "yoga", "diet", "drink", "beer", "wine", "watch", "phone",
+        "tool", "tools", "fish", "fishing", "cat", "cats", "dog", "dogs", "pets",
+        "horse", "bird", "panda", "monkey", "frog", "rose", "flower", "fruit",
+        "apple", "mango", "lemon", "honey", "sugar", "candy", "cake", "pasta",
+        "burger", "sushi", "tea", "liar", "devil", "satan", "angel", "president",
+        "chief", "boss", "agent", "partner", "expert", "adviser", "promo", "sale",
+        "listing", "order", "delivery", "property", "realestate", "interior",
+        "decor", "insurance", "school", "lessons", "english", "calendar",
+        "feedback", "file", "logo", "name", "nickname", "list", "plate", "mall",
+        "lady", "queen", "prince", "trust", "honest", "pride", "desire", "dawn",
+        "north", "south", "island", "gulf", "drop", "seven", "sevens", "anime",
+        "waifu", "funny", "viral", "weird", "awesome", "superb", "superior",
+        "chart", "board", "panel", "studio", "hub", "lab", "labs", "zone",
+    ],
+    "finance": [
+        "pay", "payment", "payments", "bank", "banker", "banking", "fund",
+        "funds", "capital", "invest", "investor", "asset", "assets", "credit",
+        "loan", "debt", "tax", "cash", "money", "wealth", "rich", "profit",
+        "income", "budget", "price", "deposit", "exchange", "broker", "trade",
+        "trades", "trader", "trading", "stock", "stocks", "bond", "bonds", "forex",
+        "gold", "silver", "dollar", "euro", "coin", "coins", "currency",
+        "finance", "invoice", "wallet", "insurance", "balance", "account",
+        "escrow", "checkout", "billing", "salary", "bonus", "earn", "gain",
+        "fintech", "neobank", "ebank", "paybox", "cashback", "rate", "middleman",
     ],
     "games": [
         "gamer", "play", "player", "game", "quest", "loot", "raid", "boss", "tank",
@@ -58,6 +118,18 @@ BASE_WORDS: dict[str, list[str]] = {
         "reaper", "shade", "spectre", "axel", "zion", "orion", "atlas", "loki",
     ],
 }
+
+# Тематики, которые на Fragment стоят дороже остальных (IT / крипта / финансы).
+PREMIUM_CATEGORIES = ("it", "crypto", "finance")
+
+
+def words_by_category(dictionary: dict[str, list[str]], categories: tuple[str, ...]) -> set[str]:
+    """Слова из выбранных категорий одним множеством."""
+    words: set[str] = set()
+    for name in categories:
+        words.update(dictionary.get(name, []))
+    return words
+
 
 # Допустимое слово для словаря: только латиница, 2..12 символов.
 _WORD_RE = re.compile(r"^[a-z]{2,12}$")

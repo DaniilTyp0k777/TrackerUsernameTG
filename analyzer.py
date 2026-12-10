@@ -1,0 +1,316 @@
+"""
+analyzer.py — глубокий анализ юзернейма: смысл, фонетика, визуальная чистота.
+
+Итоговый балл 0-100 складывается из пяти частей:
+
+    длина        0-15   короткие дороже (5 символов — максимум)
+    Fragment     0-10   насколько похожие ники дорого продавались (fragment_sales)
+    семантика    0-35   analyze_semantics: реальные корни, тематика, сочетаемость
+    фонетика     0-25   analyze_phonetics: 3+ согласные подряд, чередование
+    визуал       0-15   analyze_visuals: путаница rn/m, l/1, o/0, повторы
+
+Плюс оценка стоимости в TON (valuation.Valuator) и короткий отчет «почему такой балл».
+
+Быстрая проверка:  python analyzer.py
+"""
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Optional
+
+from wordlists import PREMIUM_CATEGORIES, load_dictionary
+
+VOWELS = set("aeiouy")
+
+# Короткие слова, которые считаем корнями, хотя в них 2 буквы.
+SHORT_ROOTS = {"ai", "io", "my", "go", "up", "hq", "ox"}
+
+# Слова с негативной окраской: ник с ними продается хуже (bug, scam, dump...).
+NEGATIVE_WORDS = {
+    "bug", "bugs", "fail", "error", "scam", "dump", "rekt", "dead", "sus", "noob",
+    "poor", "loss", "debt", "crash", "virus", "spam", "fake", "broke", "glitch",
+    "trash", "toxic", "lag", "slow", "weak", "bad", "sad", "ugly", "fraud",
+}
+# «Сильные» положительные слова-определения. В паре с негативом дают противоречие
+# (pure + bug), в паре с тематикой — усиливают (pure + defi).
+POSITIVE_WORDS = {
+    "pure", "prime", "royal", "gold", "elite", "smart", "fast", "lucky", "rich",
+    "best", "top", "super", "mega", "ultra", "true", "real", "bright", "ice",
+    "cold", "neo", "alpha", "first", "grand", "magic", "swift", "nova",
+}
+
+# Визуально путающиеся сочетания (в нижнем регистре, как в Telegram).
+CONFUSABLE_PAIRS = {"rn": "m", "vv": "w", "cl": "d", "nn": "m", "ii": "u"}
+# Цифры, которые легко спутать с буквами.
+CONFUSABLE_DIGITS = {"1": "l/i", "0": "o", "5": "s", "8": "b", "6": "b", "9": "g"}
+
+# Порядок категорий: первая подходящая — «главная» категория слова.
+CATEGORY_ORDER = ("finance", "crypto", "it", "nouns", "games", "english", "slang", "nicks")
+
+
+@dataclass
+class PartResult:
+    """Результат одной функции анализа: балл, заметки для отчета и детали."""
+
+    score: float
+    notes: list[str] = field(default_factory=list)
+    details: dict = field(default_factory=dict)
+
+
+@dataclass
+class UsernameAnalysis:
+    username: str
+    score: int                      # 0-100
+    value_ton: float                # оценка стоимости (valuation.py)
+    parts: dict[str, float]         # вклад каждой части
+    report: str                     # короткое объяснение для таблицы
+    hint: str = ""                  # похожая продажа на Fragment
+
+
+class Analyzer:
+    """Держит словари и базу Fragment, чтобы не загружать их для каждого ника."""
+
+    def __init__(self, db=None, valuator=None, dictionary_dir: str = "dictionaries") -> None:
+        self.db = db                    # fragment_data.FragmentDB или None
+        self.valuator = valuator        # valuation.Valuator или None
+        self.dictionary = db.dictionary if db is not None else load_dictionary(dictionary_dir)
+
+        self.words = {w for ws in self.dictionary.values() for w in ws if len(w) >= 3}
+        self.words |= SHORT_ROOTS
+        self.max_word = max(len(w) for w in self.words)
+        self.category: dict[str, str] = {}
+        for cat in CATEGORY_ORDER:
+            for w in self.dictionary.get(cat, []):
+                self.category.setdefault(w, cat)
+
+    # ------------------------------------------------------------------
+    # Разбиение на корни
+    # ------------------------------------------------------------------
+    def segment(self, letters: str) -> tuple[list[str], float]:
+        """
+        Разбивает строку на словарные корни (динамическое программирование):
+        максимум покрытых букв, при равенстве — меньше слов. defiice -> [defi, ice].
+        Возвращает (корни, доля покрытых букв).
+        """
+        n = len(letters)
+        if n == 0:
+            return [], 0.0
+        # best[i] = (покрыто, -слов, список корней) для letters[:i]
+        best: list[tuple[int, int, list[str]]] = [(0, 0, [])] * (n + 1)
+        for i in range(1, n + 1):
+            cand = best[i - 1]
+            for j in range(max(0, i - self.max_word), i - 1):
+                piece = letters[j:i]
+                if piece in self.words:
+                    prev = best[j]
+                    option = (prev[0] + len(piece), prev[1] - 1, prev[2] + [piece])
+                    if option[:2] > cand[:2]:
+                        cand = option
+            best[i] = cand
+        covered, _, roots = best[n]
+        return roots, covered / n
+
+    # ------------------------------------------------------------------
+    # 1. Семантика
+    # ------------------------------------------------------------------
+    def analyze_semantics(self, username: str) -> PartResult:
+        """
+        Смысл ника (0-35): из реальных ли слов он состоит, есть ли дорогая
+        тематика (IT / крипта / финансы) и сочетаются ли корни.
+        defi + ice -> отлично (крипта + «холодное» определение);
+        bug + pure -> плохо (негатив + противоречие).
+        """
+        letters = re.sub(r"[^a-z]", "", username.lower())
+        roots, cov = self.segment(letters)
+        notes: list[str] = []
+
+        if cov == 1.0 and len(roots) == 1:
+            score, notes = 30, ["одно слово"]
+        elif cov == 1.0 and len(roots) == 2:
+            score = 24
+        elif cov == 1.0:
+            score, notes = 14, ["3+ корня"]
+        elif cov >= 0.6:
+            score, notes = 10, ["частично слова"]
+        elif cov > 0:
+            score, notes = 4, ["почти без смысла"]
+        else:
+            score, notes = 0, ["нет корней"]
+
+        cats = [self.category.get(r, "other") for r in roots]
+        negative = [r for r in roots if r in NEGATIVE_WORDS]
+        positive = [r for r in roots if r in POSITIVE_WORDS]
+        premium = [r for r, c in zip(roots, cats) if c in PREMIUM_CATEGORIES and r not in NEGATIVE_WORDS]
+
+        if premium:
+            score += 5
+            notes.append(cats[roots.index(premium[0])])
+        if len(roots) >= 2 and premium and not negative:
+            # Тематика + определение или две тематики — хорошее сочетание.
+            others = [c for r, c in zip(roots, cats) if r not in premium]
+            if not others or any(r in POSITIVE_WORDS for r in roots) or set(others) <= {"english", "nouns"}:
+                score += 3
+                notes.append("сочетается")
+        if negative:
+            score -= 12
+            notes.append(f"негатив: {negative[0]}")
+            if positive:
+                score -= 5
+                notes.append("противоречие")
+
+        return PartResult(max(0.0, min(35.0, score)), notes,
+                          {"roots": roots, "coverage": round(cov, 2), "categories": cats})
+
+    # ------------------------------------------------------------------
+    # 2. Фонетика
+    # ------------------------------------------------------------------
+    @staticmethod
+    def analyze_phonetics(username: str) -> PartResult:
+        """
+        Произносимость (0-25): штраф за 3+ согласные подряд (xkrt) и 3+ гласные
+        (aeio), бонус за чередование гласных и согласных.
+        """
+        letters = re.sub(r"[^a-z]", "", username.lower())
+        if not letters:
+            return PartResult(0, ["нет букв"])
+        score = 12.0
+        notes: list[str] = []
+
+        worst_c = worst_v = run_c = run_v = 0
+        for ch in letters:
+            if ch in VOWELS:
+                run_v, run_c = run_v + 1, 0
+            else:
+                run_c, run_v = run_c + 1, 0
+            worst_c, worst_v = max(worst_c, run_c), max(worst_v, run_v)
+        if worst_c >= 3:
+            score -= 6 * (worst_c - 2)
+            notes.append(f"{worst_c} согл. подряд")
+        if worst_v >= 3:
+            score -= 4 * (worst_v - 2)
+            notes.append(f"{worst_v} гласн. подряд")
+
+        if len(letters) > 1:
+            switches = sum((letters[i] in VOWELS) != (letters[i + 1] in VOWELS)
+                           for i in range(len(letters) - 1))
+            ratio = switches / (len(letters) - 1)
+            score += 10 * ratio
+            if ratio >= 0.7:
+                notes.append("читается легко")
+        if not any(ch in VOWELS for ch in letters):
+            score -= 8
+            notes.append("без гласных")
+        if letters[-1] in VOWELS or letters[-1] in "nrlmsx":
+            score += 3                       # мягкое окончание: nova, token, lord
+        return PartResult(max(0.0, min(25.0, score)), notes, {"worst_consonants": worst_c})
+
+    # ------------------------------------------------------------------
+    # 3. Визуал
+    # ------------------------------------------------------------------
+    @staticmethod
+    def analyze_visuals(username: str) -> PartResult:
+        """
+        Визуальная чистота (0-15): путаница букв (rn = m, vv = w, cl = d),
+        цифры, похожие на буквы (l = 1, o = 0), повторы символов, подчеркивания.
+        """
+        name = username.lower()
+        score = 15.0
+        notes: list[str] = []
+
+        for pair, looks_like in CONFUSABLE_PAIRS.items():
+            if pair in name:
+                score -= 3
+                notes.append(f"{pair}≈{looks_like}")
+        for digit, looks_like in CONFUSABLE_DIGITS.items():
+            if digit in name:
+                score -= 4
+                notes.append(f"{digit}≈{looks_like}")
+        other_digits = sum(ch.isdigit() and ch not in CONFUSABLE_DIGITS for ch in name)
+        score -= 2 * other_digits
+        if re.search(r"(.)\1\1", name):
+            score -= 5
+            notes.append("тройной повтор")
+        elif len(re.findall(r"(.)\1", name)) >= 2:
+            score -= 2
+            notes.append("много двойных букв")
+        if "_" in name:
+            score -= 2 * name.count("_")
+            notes.append("есть _")
+        return PartResult(max(0.0, min(15.0, score)), notes)
+
+    # ------------------------------------------------------------------
+    # Базовые параметры и итог
+    # ------------------------------------------------------------------
+    @staticmethod
+    def length_points(username: str) -> float:
+        table = {5: 15, 6: 13, 7: 11, 8: 9, 9: 7, 10: 5, 11: 3, 12: 2}
+        return float(table.get(len(username), 15 if len(username) < 5 else 1))
+
+    def fragment_points(self, valuation) -> tuple[float, str]:
+        """0-10: близость к дорогим продажам Fragment (по аналогу из valuation)."""
+        comp = getattr(valuation, "comparable", None)
+        if comp is None:
+            return 0.0, ""
+        price_factor = min(1.0, math.log10(max(comp.price_ton, 10)) / 6)   # 1M TON = 1.0
+        points = 10 * min(1.0, comp.relevance * 1.5) * price_factor
+        hint = comp.describe() if comp.relation != "точное совпадение" else ""
+        return round(points, 1), hint
+
+    def analyze(self, username: str) -> UsernameAnalysis:
+        name = username.lower().lstrip("@")
+        sem = self.analyze_semantics(name)
+        pho = self.analyze_phonetics(name)
+        vis = self.analyze_visuals(name)
+
+        valuation = self.valuator.estimate(name) if self.valuator else None
+        frag, hint = self.fragment_points(valuation)
+        parts = {
+            "length": self.length_points(name),
+            "fragment": frag,
+            "semantics": sem.score,
+            "phonetics": pho.score,
+            "visuals": vis.score,
+        }
+        score = int(round(max(0.0, min(100.0, sum(parts.values())))))
+
+        roots = sem.details.get("roots") or []
+        head = "+".join(roots) if roots else "—"
+        notes = sem.notes + pho.notes + vis.notes
+        report = " · ".join([head] + notes[:4])
+        value = valuation.value_ton if valuation else 0.0
+        return UsernameAnalysis(name, score, value, parts, report, hint)
+
+
+# ---------------------------------------------------------------------------
+# Функции модуля (как в ТЗ) — используют общий Analyzer без базы Fragment.
+# ---------------------------------------------------------------------------
+_default: Optional[Analyzer] = None
+
+
+def _get() -> Analyzer:
+    global _default
+    if _default is None:
+        _default = Analyzer()
+    return _default
+
+
+def analyze_semantics(username: str) -> PartResult:
+    return _get().analyze_semantics(username)
+
+
+def analyze_phonetics(username: str) -> PartResult:
+    return Analyzer.analyze_phonetics(username)
+
+
+def analyze_visuals(username: str) -> PartResult:
+    return Analyzer.analyze_visuals(username)
+
+
+if __name__ == "__main__":
+    for sample in ["defiice", "bugpure", "cryptolord", "webdev", "xkrtzab",
+                   "burnrn", "l1ght", "moneyyy", "tokenbank", "the_real_zen"]:
+        s, p, v = analyze_semantics(sample), analyze_phonetics(sample), analyze_visuals(sample)
+        print(f"{sample:14} sem={s.score:4.1f} {s.details.get('roots')} {s.notes} | "
+              f"pho={p.score:4.1f} {p.notes} | vis={v.score:4.1f} {v.notes}")
