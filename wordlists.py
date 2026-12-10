@@ -27,7 +27,12 @@ BASE_WORDS: dict[str, list[str]] = {
         "magic", "royal", "silk", "venom", "steel", "crown", "sword", "arrow",
         # Слова-аффиксы генератора: без них aether+born или pay+guru не разбирались бы на слова.
         "born", "smith", "gate", "real", "fall", "guru", "lore", "deals", "wing",
-        "verse", "mark", "get", "base", "craft",
+        "verse", "mark", "get", "base", "craft", "check", "deep", "free", "new", "big",
+        # Короткие слова для ников 5-6 букв (3+3, 4+2): sun+way, eco+kit, jet+pal.
+        "way", "fit", "kit", "pad", "pal", "bay", "den", "gym", "job", "bar", "cup", "map",
+        "mix", "pen", "pin", "set", "zip", "dot", "ink", "log", "jet", "air", "fun", "joy",
+        "hot", "eco", "bio", "geo", "owl", "bee", "oak", "day", "spot", "nest", "hive", "deck",
+        "yard", "fly", "hill", "peak", "path", "road", "wise", "keen", "sure", "glow",
     ],
     "it": [
         "code", "dev", "hack", "hacker", "byte", "bit", "data", "stack", "node",
@@ -134,6 +139,50 @@ RARE_CATEGORIES = ("mythology", "adjectives", "latin", "scifi")
 BANAL_SUFFIXES = ("bot", "box", "ai", "pay", "dev")
 # Корень, который встречается в корпусе чаще этого числа раз, считается заезженным.
 BANAL_ROOT_LIMIT = 10
+
+# Роли слов в составном нике. Осмысленная пара — «определение + слово»
+# (neo+bank, sun+ares, dark+pilot) или «слово + типичное окончание» (pay+box,
+# check+up, man+city). Пары вне этих ролей (bet+ymir, styx+red, seth+tea) — склейки
+# без смысла. Список дополняется ролями из реальных продаж Fragment
+# (см. learning.QualityFilter): первый корень проданного ника — «голова», последний — «хвост».
+HEAD_WORDS = {
+    "neo", "sun", "moon", "star", "dark", "night", "iron", "gold", "red", "blue", "black",
+    "white", "true", "real", "pure", "prime", "smart", "fast", "easy", "open", "super", "mega",
+    "meta", "hyper", "ultra", "nano", "micro", "deep", "big", "new", "free", "wild", "cool",
+    "ice", "fire", "cyber", "crypto", "pay", "cash", "coin", "token", "block", "chain", "data",
+    "code", "game", "play", "lucky", "magic", "royal", "alpha", "omega", "void", "solar",
+    "lunar", "sky", "sea", "storm", "shadow", "silver", "steel", "frost", "neon", "nova", "zen",
+    "swift", "bold", "calm", "cold", "silent", "rapid", "light", "cloud", "dream", "money",
+    "bank", "trade", "check", "man", "mind", "soul", "art", "net", "tech", "bit", "ton", "gem",
+    "bull", "bear", "whale", "degen", "first", "plus", "gift", "rain", "space", "time", "love",
+    "home", "city", "world", "music", "film", "photo", "travel", "food", "sport", "dragon",
+    "ghost", "wolf", "fox", "hawk", "raven", "lion", "tiger", "fortune", "secret", "elite",
+    "air", "fun", "joy", "hot", "eco", "bio", "geo", "owl", "oak", "day", "jet", "zip", "mix",
+    "ink", "fly", "peak", "wise", "keen", "sure", "glow", "bee", "hill",
+}
+TAIL_WORDS = {
+    "lord", "punk", "forge", "core", "born", "rune", "wing", "fall", "gate", "craft", "shade",
+    "flux", "verse", "wave", "rift", "lore", "mark", "smith", "fund", "bank", "pay", "hub",
+    "lab", "labs", "dao", "club", "pro", "king", "zone", "max", "app", "bot", "team",
+    "capital", "market", "swap", "world", "city", "base", "land", "news", "chat", "shop",
+    "store", "trade", "cash", "coin", "wallet", "house", "life", "guru", "star", "boss",
+    "deal", "deals", "link", "card", "box", "dev", "code", "studio", "up", "me", "blade",
+    "hunter", "rider", "pilot", "knight", "slayer", "port", "point", "space", "vault", "mint",
+    "pool", "net", "man", "girl", "boy", "fox", "wolf", "hawk", "crew", "army", "camp",
+    "tower", "castle", "empire", "kingdom", "garden", "game", "games", "play", "quest", "chain",
+    "block", "money", "trust", "union", "media", "music", "radio", "gram", "drop", "gift",
+    "gifts", "pass", "ton", "coins", "tokens", "bet", "bets", "zen", "flow", "spark",
+    "light", "fire", "storm", "moon", "sun", "sky", "soul", "mind", "dream", "lion", "tiger",
+    "way", "fit", "kit", "pad", "pal", "bay", "den", "gym", "job", "bar", "cup", "map", "mix",
+    "pen", "pin", "set", "dot", "ink", "log", "jet", "spot", "nest", "hive", "deck", "yard",
+    "owl", "bee", "cat", "dog", "kid", "car", "fly", "hill", "peak", "path", "road", "glow",
+}
+# Аббревиатуры и сокращения: внутри склейки читаются как мусор (apicars, llmdog, gptcat).
+ACRONYMS = {
+    "api", "sdk", "gpu", "cpu", "cli", "llm", "gpt", "nft", "nfts", "dex", "dapp", "vpn",
+    "usdt", "usdc", "busd", "eth", "btc", "mvp", "saas", "hq", "io", "ai", "wifi", "sol",
+    "okex", "shib", "hodl", "fomo", "rekt",
+}
 
 
 def root_frequency(roots: Iterable[str], corpus: Iterable[str]) -> dict[str, int]:
