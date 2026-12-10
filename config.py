@@ -37,9 +37,15 @@ class Config:
     fragment_delay_max: float = 3.0
     fragment_proxy: bool = True   # ходить на fragment.com через тот же пул прокси
 
-    db_path: str = "data/cache.sqlite3"
+    db_path: str = "data/cache.sqlite3"      # кэш проверок + таблица fragment_sales
     results_dir: str = "results"
     dictionary_dir: str = "dictionaries"
+
+    # Исторические данные Fragment (*.txt выгрузки с fragment.com или CSV
+    # username,price,status). Импортируются автоматически, если база пуста.
+    fragment_data_dir: str = "fragment_data"
+    # Ники дороже этого порога (TON) подсвечиваются золотым.
+    gold_threshold: float = 50.0
 
     def validate(self) -> None:
         if not self.api_id or not self.api_hash:

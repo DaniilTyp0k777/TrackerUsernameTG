@@ -15,5 +15,7 @@
   "fragment_proxy": true,
   "db_path": "data/cache.sqlite3",
   "results_dir": "results",
-  "dictionary_dir": "dictionaries"
+  "dictionary_dir": "dictionaries",
+  "fragment_data_dir": "fragment_data",
+  "gold_threshold": 50
 }

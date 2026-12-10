@@ -1,13 +1,15 @@
 # TrackerUsernameTG
 
-Инструмент для поиска «красивых» свободных юзернеймов Telegram: генерирует мутации, портманто и лит-спик, оценивает ценность ника от 0 до 100, бережно проверяет доступность через Telegram API и Fragment.
+Инструмент для поиска ликвидных (дорогих) свободных юзернеймов Telegram: учится на истории продаж Fragment, генерирует ники по образцу проданных, оценивает их в TON и бережно проверяет доступность через Telegram API и Fragment.
 
 ## Возможности
 
-- **Генерация** (`generator.py`): портманто (`dark + pilot -> darkpilot`, `crypto + lord -> cryptlord`, `neon + onyx -> neonyx`), аффиксы (`_dev`, `_gg`, `the_real_`, `_hq`, `_io`, `x_`, `_x`), читаемый лит-спик (`hacker -> h4ck3r`), короткие произносимые ники из слогов (`vyn -> vyna`, `kro -> krox`, `zexor`).
-- **Скоринг** (`scorer.py`): длина, читаемость (штраф за 3+ согласные подряд, бонус за чередование), цифры, смысл (покрытие словами из словаря), подчеркивания.
-- **Безопасная проверка** (`checker.py`): кэш SQLite (ник не проверяется повторно в тот же день), пул SOCKS5-прокси, случайная пауза 5-15 с, обработка FloodWait (скрипт спит, а не падает), опциональная проверка Fragment.
-- **CLI** (`main.py`): живая таблица rich `Username | Score | Status | Link`, свободные ники подсвечиваются зеленым со звуковым сигналом (winsound на Windows), результаты сохраняются в CSV.
+- **Данные Fragment** (`fragment_data.py`): парсит выгрузки с fragment.com (`fragment_data/AlreadySold.txt`, `OnAuctionNow.txt`) и CSV `username,price,status`, хранит их в SQLite (таблица `fragment_sales`). Если файлов нет, загружается демо-база реальных продаж (hacker, liar, news, web3, crypto, code, bank...). `get_top_patterns()` показывает, какие корни (`crypto`, `bank`, `web`, `chat`) и длины чаще всего продаются дорого.
+- **Генерация** (`generator.py`): market-ники по корням дорогих продаж (`@crypto` за 153k -> `cryptolord`, `cryptowave`, `cryptofund`, `mycrypto`), склейки IT / крипта / финансы (`webpay`, `tokenbank`), реальные слова. Бессмысленные слоги убраны, лит-спик только для слов от 7 букв.
+- **Оценка в TON** (`valuation.py`): `estimate_value(username)` учитывает длину, реальное слово или нет, тематику (IT / крипта / финансы) и похожие продажи из `fragment_sales`. Ники дороже 50 TON подсвечиваются золотым.
+- **Скоринг** (`scorer.py`): прежний балл 0-100 за читаемость и смысл.
+- **Безопасная проверка** (`checker.py`): логика не изменилась (кэш SQLite, SOCKS5, пауза 5-15 с, FloodWait, Fragment). Новый `SmartChecker` (`smart_checker.py`) для свободных ников дописывает аналог: «свободен, похожий @web3 продан за 224k TON».
+- **CLI** (`main.py`): меню Smart Generate / Fragment Stats / импорт / классический режим, живая таблица rich `Username | TON | Score | Status | Link`, CSV с результатами.
 
 ## Установка
 
@@ -34,16 +36,25 @@ pip install -r requirements.txt
 ## Запуск
 
 ```bash
-python main.py --dry-run            # только генерация и скоринг, без Telegram
-python main.py                      # 1000 ников -> топ-100 -> проверка
-python main.py --count 2000 --top 150 --min-length 5 --no-fragment
+python main.py                          # интерактивное меню
+python main.py smart --dry-run          # Smart Generate без Telegram: генерация + оценка в TON
+python main.py smart --count 2000 --top 50
+python main.py stats                    # Fragment Stats: топ-10 продаж, цены по категориям, дорогие корни
+python main.py import fragment_data/    # импорт выгрузок Fragment (txt/csv) в SQLite
+python main.py classic --dry-run        # старый режим (скоринг 0-100)
+python main.py --dry-run                # флаги без команды = классический режим, как раньше
 ```
+
+**Данные Fragment.** Скопируй таблицу со страницы fragment.com (Sold / Top Auctions) в `.txt` и положи в `fragment_data/`, либо сделай CSV `username,price,status` (status: `sold`, `auction`, `sale`). При первом запуске база заполнится автоматически; новые файлы добавляй через `python main.py import <путь>`.
 
 | Флаг | По умолчанию | Описание |
 |---|---|---|
 | `--count` | 1000 | сколько ников сгенерировать |
 | `--top` | 100 | сколько лучших отправить на проверку |
-| `--min-score` | 40 | порог отсева мусора |
+| `--min-value` | 5 | smart: минимальная оценка в TON |
+| `--word-share` | 0.2 | smart: макс. доля одиночных словарных слов в топе (они почти всегда заняты) |
+| `--top-n` | 10 | stats: сколько продаж показать |
+| `--min-score` | 40 | classic: порог отсева мусора |
 | `--min-length` | 4 | минимальная длина (4 = включая ники, доступные только на Fragment) |
 | `--max-length` | 14 | максимальная длина |
 | `--short-share` | 0.3 | максимальная доля 4-буквенных ников в топе |
@@ -64,7 +75,7 @@ python main.py --count 2000 --top 150 --min-length 5 --no-fragment
 ## Важно про ограничения Telegram
 
 - Обычный юзернейм — от **5** символов: `a-z`, `0-9`, `_`, первый символ — буква. Поэтому `elite -> 3lit3` недопустим, генератор сделает `el1t3`.
-- 4-символьные юзернеймы существуют только как коллекционные на Fragment, и обычный API их не принимает. Для них чекер сразу смотрит Fragment. 3-символьных юзернеймов в Telegram нет, поэтому 3-буквенные слоги используются как основа.
+- 4-символьные юзернеймы существуют только как коллекционные на Fragment, и обычный API их не принимает. Для них чекер сразу смотрит Fragment. Smart Generate поэтому генерирует ники от 5 символов.
 - **FloodWait выдается на аккаунт, а не на IP.** Прокси скрывают IP и распределяют сетевую нагрузку, но реально ускорить проверку можно только несколькими аккаунтами (`sessions` в конфиге). Прокси у одной сессии специально не меняется на каждом запросе: частая смена IP выглядит подозрительно и повышает риск бана.
 - Не уменьшай паузы ниже 5-15 с. Лучше один стабильный аккаунт, чем забаненный.
 - Парсинг Fragment зависит от разметки сайта. Если она изменится, поправь регулярные выражения в `FragmentClient`.
@@ -72,10 +83,14 @@ python main.py --count 2000 --top 150 --min-length 5 --no-fragment
 ## Структура
 
 ```
-main.py             CLI (rich), точка входа
-generator.py        генерация ников
+main.py             CLI (rich), меню и точка входа
+fragment_data.py    данные продаж Fragment: парсинг, SQLite, аналитика корней и длин
+fragment_data/      сюда клади выгрузки с fragment.com (AlreadySold.txt, OnAuctionNow.txt)
+generator.py        генерация ников (market / themed / word / portmanteau / affix / leet)
+valuation.py        оценка стоимости в TON (estimate_value)
 scorer.py           оценка 0-100
-checker.py          кэш SQLite, прокси, Telegram API, Fragment
+checker.py          кэш SQLite, прокси, Telegram API, Fragment (без изменений)
+smart_checker.py    SmartChecker: проверка + подсказка о похожих продажах Fragment
 config.py           загрузка конфига
 wordlists.py        встроенные словари + загрузка dictionaries/*.txt
 config.example.json пример конфига
