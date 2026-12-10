@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional, TypeVar
 
-from rich.console import Console, Group
+from rich.console import Console
 from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
@@ -30,6 +30,7 @@ from analyzer import Analyzer, breakdown_text
 from config import Config, load_config
 from fragment_data import FragmentDB, format_ton
 from generator import MIN_LENGTH, Candidate, GenePool, UsernameGenerator
+from live_view import RunView, pause_of, requests_of
 from learning import (DEFAULT_LENGTH_TARGET, HistoryRecord, NameHistory, QualityConfig,
                       QualityFilter, RootStats, StrategyAllocator, fragment_seeds,
                       prefilter_invalid, weak_strategies)
@@ -98,7 +99,9 @@ class Row:
     cached: bool = False
     roots: list[str] = field(default_factory=list)
     breakdown: str = ""            # разбивка скора: L15 Lq12 S32 P18 V10 B-25
-    p_free: float = 0.0            # вероятность, что ник свободен (model.py)
+    p_free: Optional[float] = None  # P(free) из model.py; None — модель не обучена (мало истории)
+    fragment_state: str = ""       # On auction / For sale / ... (checker.FragmentInfo)
+    fragment_price: str = ""
     value_breakdown: str = ""      # разбивка оценки TON: база x слова x тема x корни ...
 
 
@@ -255,6 +258,16 @@ def save_pending(rows: list[Row], path: str = PENDING_FILE) -> int:
     return len(lines)
 
 
+def rank_key(r: Row) -> tuple:
+    """
+    Ранжирование: ожидаемая стоимость P(free) x оценка в TON; без модели (P(free)
+    не рассчитан) — по скору ликвидности и стоимости.
+    """
+    if r.p_free is None:
+        return (0, -r.score, -r.value, r.username)
+    return (0, -r.p_free * r.value, -r.score, r.username)
+
+
 def build_rows(params: RunParams, cfg: Config, db: FragmentDB, analyzer: Analyzer,
                pool: GenePool, history: NameHistory) -> tuple[list[Row], Counter, ModelReport, list[Row]]:
     """
@@ -323,29 +336,23 @@ def build_rows(params: RunParams, cfg: Config, db: FragmentDB, analyzer: Analyze
                             roots=qfilter.roots(c.username), breakdown=breakdown_text(a.parts),
                             value_breakdown=a.value_breakdown))
 
-    # Модель P(free): обучается на name_history + Fragment, без данных — эвристика по корням.
-    def heuristic(name: str, kind: str, roots: list[str]) -> float:
-        if stats is None:
-            return 0.1
-        rate = stats.strategies.get(kind)
-        kind_w = rate.smoothed(stats.prior) / stats.prior if rate else 1.0
-        return max(0.001, min(0.95, stats.prior * stats.name_weight(roots) * kind_w))
-
+    # Модель P(free): обучается на name_history + Fragment. Мало истории -> P(free)
+    # не рассчитывается (None), а не подставляется одно и то же число всем никам.
     if params.use_model:
         with console.status("Обучаю модель P(free) на истории проверок..."):
-            model = build_model(history, db, analyzer, qfilter, fallback=heuristic)
+            model = build_model(history, db, analyzer, qfilter)
         report = model.report
-        predict = model.predict
+        predict = model.predict if report.ready else None
     else:
         report = ModelReport(False, note="выключена в настройках")
-        predict = heuristic
+        predict = None
 
     def select() -> tuple[list[Row], Counter]:
-        for r in rows:
-            if not r.p_free:
-                r.p_free = round(predict(r.username, r.kind, r.roots), 4)
-        # Ранжирование: ожидаемая стоимость = P(free) x оценка в TON, затем скор.
-        rows.sort(key=lambda r: (-r.p_free * r.value, -r.score, r.username))
+        if predict is not None:
+            for r in rows:
+                if r.p_free is None:
+                    r.p_free = round(predict(r.username, r.kind, r.roots), 4)
+        rows.sort(key=rank_key)
         return qfilter.select_batch(rows, params.top_check, mix, roots_of=lambda r: r.roots,
                                     name_of=lambda r: r.username, kind_of=lambda r: r.kind,
                                     length_target=params.length_target)
@@ -424,7 +431,7 @@ def analysis_text(r: Row) -> str:
         text = f"{text} · {r.detail[len('свободен, '):]}"
     elif r.status in ("Invalid", "Reserved") and r.detail:
         text = f"{text} · {r.detail}"          # причина Invalid / резерва
-    if r.p_free:
+    if r.p_free is not None:
         text = f"{text} · P(free) {r.p_free:.0%}"
     if r.value_breakdown:
         text = f"{text} · TON: {r.value_breakdown}"
@@ -444,56 +451,52 @@ def show_dry_run(rows: list[Row], threshold: float) -> None:
     console.print(table)
 
 
-def render_table(rows: list[Row], current: int, status_line: str, threshold: float) -> Group:
-    table = Table(title=f"Проверка {len(rows)} ников", expand=True, header_style="bold")
-    table.add_column("Username", no_wrap=True)
-    table.add_column("Score", justify="right")
-    table.add_column("Value (TON)", justify="right")
-    table.add_column("Status", no_wrap=True)
-    table.add_column("Analysis", overflow="fold")
+CSV_HEADER = ["username", "score", "value_ton", "status", "analysis", "fragment_hint", "kind",
+              "link", "detail", "roots", "breakdown", "p_free", "value_breakdown"]
 
-    # Все найденные + «окно» вокруг текущей строки, чтобы таблица влезала в экран.
-    max_rows = max(10, console.size.height - 12)
-    found = {i for i, r in enumerate(rows) if r.status in ("Available", "Fragment")}
-    window = set(range(max(0, current - max_rows), min(len(rows), current + 4)))
-    for i in sorted(found | window)[-max_rows:]:
-        r = rows[i]
-        status = r.status + (" [кэш]" if r.cached else "")
-        if r.status == "Fragment" and r.detail:
-            status += f" ({r.detail})"
-        table.add_row(name_cell(r, threshold), str(r.score), value_cell(r, threshold),
-                      status, Text.from_markup(analysis_text(r)), style=STATUS_STYLE.get(r.status, ""))
 
-    done = sum(r.status not in ("Pending", "Checking") for r in rows)
-    counts = {s: sum(r.status == s for r in rows)
-              for s in ("Available", "Fragment", "Taken", "Taken (User)", "Taken (Channel)", "Taken (Local)",
-                        "Reserved", "Invalid")}
-    footer = Text.assemble(
-        (f"Проверено {done}/{len(rows)}  ", "bold"),
-        (f"свободно {counts['Available']}  ", "green"),
-        (f"Fragment {counts['Fragment']}  ", "magenta"),
-        (f"юзеры {counts['Taken (User)']}  ", "red"),
-        (f"каналы {counts['Taken (Channel)']}  ", "yellow"),
-        (f"резерв {counts['Reserved']}  invalid {counts['Invalid']}  ", "yellow"),
-        (f"занято {counts['Taken']}  стоп-лист {counts['Taken (Local)']}   ", "red"),
-        (status_line, "cyan"),
-    )
-    return Group(table, footer)
+def csv_row(r: Row) -> list:
+    return [r.username, r.score, r.value, r.status, r.analysis, r.hint, r.kind, r.link,
+            r.detail, "+".join(r.roots), r.breakdown, "" if r.p_free is None else r.p_free,
+            r.value_breakdown]
+
+
+class ResultWriter:
+    """
+    Пишет CSV построчно — сразу после каждой проверки (flush), поэтому при
+    FloodWait, обрыве сети, Ctrl+C или закрытом окне проверенное не теряется.
+    Pending (непроверенные) в CSV не пишутся — они уходят в pending.txt.
+    """
+
+    def __init__(self, results_dir: str) -> None:
+        folder = Path(results_dir)
+        folder.mkdir(parents=True, exist_ok=True)
+        self.path = folder / f"results_{datetime.now():%Y-%m-%d_%H%M%S}.csv"
+        self._fh = self.path.open("w", newline="", encoding="utf-8")
+        self._writer = csv.writer(self._fh)
+        # Прежние колонки на прежних местах; новые (detail, roots, breakdown) — в конце.
+        self._writer.writerow(CSV_HEADER)
+        self._fh.flush()
+        self.count = 0
+
+    def add(self, r: Row) -> None:
+        if r.status in ("Pending", "Checking"):
+            return
+        self._writer.writerow(csv_row(r))
+        self._fh.flush()
+        self.count += 1
+
+    def close(self) -> None:
+        if not self._fh.closed:
+            self._fh.close()
 
 
 def save_results(rows: list[Row], results_dir: str) -> Path:
-    folder = Path(results_dir)
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"results_{datetime.now():%Y-%m-%d_%H%M%S}.csv"
-    with path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.writer(fh)
-        # Прежние колонки на прежних местах; новые (detail, roots, breakdown) — в конце.
-        writer.writerow(["username", "score", "value_ton", "status", "analysis", "fragment_hint", "kind",
-                         "link", "detail", "roots", "breakdown", "p_free", "value_breakdown"])
-        for r in rows:
-            writer.writerow([r.username, r.score, r.value, r.status, r.analysis, r.hint, r.kind, r.link,
-                             r.detail, "+".join(r.roots), r.breakdown, r.p_free, r.value_breakdown])
-    return path
+    writer = ResultWriter(results_dir)
+    for r in rows:
+        writer.add(r)
+    writer.close()
+    return writer.path
 
 
 def beep() -> None:
@@ -514,53 +517,76 @@ def beep() -> None:
 # ---------------------------------------------------------------------------
 # Проверка в Telegram (кэш, прокси, FloodWait и паузы — в checker.py, без изменений)
 # ---------------------------------------------------------------------------
-async def run_checks(rows: list[Row], params: RunParams, cfg: Config, db: FragmentDB) -> None:
+async def run_checks(rows: list[Row], params: RunParams, cfg: Config, db: FragmentDB,
+                     history: NameHistory, writer: ResultWriter) -> Optional[str]:
+    """
+    Последовательная проверка партии. Каждый результат СРАЗУ пишется в name_history
+    и CSV. Возвращает причину остановки (FloodWait / сеть / лимит / Ctrl+C) или None.
+    Запросы к Telegram — только в checker.py (один аккаунт, CheckUsername, SafePacer).
+    """
     # Импорт здесь, чтобы dry-run работал даже без telethon.
-    from checker import CheckCache, FloodWaitStop, RunLimitReached
+    from checker import CheckCache, ConnectionLost, FloodWaitStop, RunLimitReached
     from smart_checker import SmartChecker
 
     cfg.validate()
-    state = {"status": "", "current": 0}
+    view = RunView(total=len(rows), limit=cfg.max_checks_per_run, threshold=cfg.gold_threshold)
     checker = SmartChecker(
         cfg,
         CheckCache(cfg.db_path),
-        on_status=lambda text: state.__setitem__("status", text),
+        on_status=lambda text: setattr(view, "status_line", text),
         fragment=params.check_fragment,
         fragment_db=db,
     )
-    # Вход по номеру телефона (первый запуск) — до Live, чтобы ввод кода не мешал таблице.
-    console.print("Подключаюсь к Telegram...")
-    await checker.start()
-    console.print(f"[green]Аккаунтов: {len(checker.slots)}, прокси в пуле: {len(checker.pool)}[/]")
-
+    view.pause, view.requests = pause_of(checker), requests_of(checker)
+    stop: Optional[str] = None
     try:
-        with Live(get_renderable=lambda: render_table(rows, state["current"], state["status"],
-                                                      cfg.gold_threshold),
-                  console=console, refresh_per_second=4):
-            for i, row in enumerate(rows):
-                state["current"] = i
+        # Вход по номеру телефона (первый запуск) — до Live, чтобы ввод кода не мешал экрану.
+        console.print("Подключаюсь к Telegram...")
+        await checker.start()
+        console.print(f"[green]Аккаунт: {checker.slot.name}, прокси в пуле: {len(checker.pool)}[/]")
+        with Live(get_renderable=lambda: (_sync_view(view, checker), view.render())[1],
+                  console=console, refresh_per_second=4, vertical_overflow="crop"):
+            for row in rows:
+                view.current = row.username
                 row.status = "Checking"
                 result = await checker.check(row.username)
                 row.status, row.detail = result.status.value, result.detail
                 row.link, row.cached = result.link, result.cached
+                row.fragment_state = getattr(result, "fragment_state", "")
+                row.fragment_price = getattr(result, "fragment_price", "")
+                history.record(HistoryRecord(row.username, row.kind, row.roots, row.status,
+                                             row.score, row.value, row.detail))
+                writer.add(row)
+                view.add(row.username, row.status, row.value, row.score, row.link, row.detail,
+                         row.fragment_state, row.fragment_price, row.cached)
                 if row.status == "Available":
                     asyncio.get_running_loop().run_in_executor(None, beep)
-            state["status"] = "Готово"
+            view.current = ""
     except FloodWaitStop as exc:
-        # Бан длиннее часа: не ждем, а сохраняемся и выходим — аккаунт не трогаем.
-        console.print(f"[bold red][!] Telegram выдал бан на {exc.hours:.1f} часов. "
-                      "Аккаунт в безопасности. Ждем...[/]")
-        console.print("[yellow]Проверенное сохраняю в CSV, непроверенное — в pending.txt. "
-                      "Запусти снова, когда бан закончится.[/]")
+        stop = (f"[!] Telegram выдал FloodWait: {exc.text()}. Проверка остановлена, новых запросов "
+                "до этого времени не будет (повторный запуск тоже подождет). Это снижает риск "
+                "более долгого ограничения, но не гарантирует его отсутствие.")
+    except ConnectionLost as exc:
+        stop = f"[!] Проверка остановлена: потеряна связь с Telegram ({exc})."
     except RunLimitReached as exc:
-        console.print(f"[yellow]{exc} — остальное в pending.txt.[/]")
+        stop = f"{exc} — остальное в {PENDING_FILE}."
     except (KeyboardInterrupt, asyncio.CancelledError):
-        console.print("[yellow]Остановлено — сохраняю то, что успели проверить.[/]")
+        stop = "Остановлено вручную — проверенное уже сохранено."
     finally:
         for row in rows:
             if row.status == "Checking":
-                row.status = "Pending"
+                row.status = "Pending"      # прерванный ник не считается проверенным
         await checker.close()
+    if stop:
+        console.print(f"[bold red]{stop}[/]" if stop.startswith("[!]") else f"[yellow]{stop}[/]")
+    return stop
+
+
+def _sync_view(view: RunView, checker) -> None:
+    """Состояние подключения и FloodWait — из чекера на каждый кадр."""
+    view.connection = checker.connection
+    stopped = checker.stopped
+    view.flood = stopped.text() if stopped is not None and hasattr(stopped, "text") else ""
 
 
 def show_summary(rows: list[Row], threshold: float) -> None:
@@ -576,8 +602,11 @@ def show_summary(rows: list[Row], threshold: float) -> None:
     table.add_column("Status")
     table.add_column("Analysis", overflow="fold")
     for r in found:
+        status = r.status
+        if r.status == "Fragment":
+            status = f"Fragment: {r.detail or 'Unknown'}\n{r.link}"
         table.add_row(name_cell(r, threshold), str(r.score), value_cell(r, threshold),
-                      r.status, Text.from_markup(analysis_text(r)), style=STATUS_STYLE[r.status])
+                      status, Text.from_markup(analysis_text(r)), style=STATUS_STYLE[r.status])
     console.print(table)
 
 
@@ -629,11 +658,12 @@ def show_report(rows: list[Row], dropped: Counter, threshold: float, dry_run: bo
     if model is not None:
         console.print(f"[bold]Модель[/] {model.text()}")
         checked = [r for r in rows if r.status not in ("Pending", "Checking", "Error")]
-        if checked and not dry_run:
-            hits = [r for r in checked if r.status == "Available"]
-            avg_p = sum(r.p_free for r in checked) / len(checked)
+        predicted = [r for r in checked if r.p_free is not None]
+        if predicted and not dry_run:
+            hits = [r for r in predicted if r.status == "Available"]
+            avg_p = sum(r.p_free for r in predicted) / len(predicted)
             console.print(f"[dim]В этой партии: предсказано в среднем {avg_p:.0%} свободных, "
-                          f"на деле {len(hits) / len(checked):.0%}[/]")
+                          f"на деле {len(hits) / len(predicted):.0%}[/]")
 
     found = sorted((r for r in rows if r.status == "Available"), key=lambda r: -r.value)[:10]
     if found:
@@ -665,6 +695,12 @@ def main() -> None:
     pool = GenePool(cfg.db_path)
     history = NameHistory(cfg.db_path)
     try:
+        # Диагностика: какая база и сколько в ней истории (раньше запуск из другой
+        # папки молча создавал новую пустую базу -> «0 проверок»).
+        rows_hist = history.training_rows()
+        free_hist = sum(1 for *_x, st in rows_hist if st == "Available")
+        console.print(f"[dim]Конфиг: {cfg.config_source}\nБаза: {Path(cfg.db_path).resolve()} · "
+                      f"история: {len(rows_hist)} проверок ({free_hist} свободных)[/]")
         console.print(f"[dim]Fragment: {db.ensure_data(cfg.fragment_data_dir)}[/]")
         if db.is_demo_only():
             console.print(f"[bold red]Нет выгрузок Fragment в папке {db.resolve_dir(cfg.fragment_data_dir)} — "
@@ -703,29 +739,40 @@ def main() -> None:
         else:
             # Жесткий лимит за запуск: лучшие по P(free) x стоимость — в проверку,
             # остальные — в pending.txt на следующий раз.
-            rows.sort(key=lambda r: (-r.p_free * r.value, -r.score, r.username))
             limit = cfg.max_checks_per_run
+            rows.sort(key=rank_key)
             if len(rows) > limit:
                 rest = rows[limit:] + rest
                 rows = rows[:limit]
                 console.print(f"[yellow]Лимит {limit} проверок за запуск: проверю топ-{limit}, "
                               f"остальные — в {PENDING_FILE}.[/]")
+            # Сначала pending.txt со ВСЕМИ кандидатами: даже при аварии ничего не потеряется
+            # (уже проверенные при следующем запуске отсеет черный список истории).
+            save_pending(rows + rest)
+            writer = ResultWriter(cfg.results_dir)
             try:
-                asyncio.run(run_checks(rows, params, cfg, db))
+                asyncio.run(run_checks(rows, params, cfg, db, history, writer))
             except ValueError as exc:           # не заполнен api_id / api_hash
                 console.print(f"[red]{exc}[/]")
-                return
             except KeyboardInterrupt:
-                pass
+                console.print("[yellow]Остановлено вручную — проверенное уже сохранено.[/]")
+            except Exception as exc:  # noqa: BLE001 — сохранить состояние важнее, чем упасть
+                console.print(f"[red]Ошибка проверки: {type(exc).__name__}: {exc}[/]")
+            finally:
+                writer.close()
+                for row in rows:
+                    if row.status == "Checking":
+                        row.status = "Pending"
+                unchecked = [r for r in rows if r.status == "Pending"]
+                saved = save_pending(unchecked + rest)
+                console.print(f"[dim]{PENDING_FILE}: {saved} ников на следующий запуск[/]")
             show_summary(rows, cfg.gold_threshold)
-            unchecked = [r for r in rows if r.status == "Pending"]
-            saved = save_pending(unchecked + rest)
-            console.print(f"[dim]{PENDING_FILE}: {saved} ников на следующий запуск[/]")
             rows = [r for r in rows if r.status != "Pending"]
 
-        recorded = 0 if params.dry_run else record_history(history, rows)
+        # В живом прогоне история и CSV уже записаны построчно во время проверки.
+        recorded = 0 if params.dry_run else writer.count
         added = update_gene_pool(pool, rows, params.dry_run, params.min_value)
-        path = save_results(rows, cfg.results_dir)
+        path = save_results(rows, cfg.results_dir) if params.dry_run else writer.path
         show_report(rows, dropped, cfg.gold_threshold, params.dry_run, model_report)
         pool_note = "dry-run, без изменений" if params.dry_run else f"+{added}"
         console.print(f"Генофонд: {pool_note} (всего {pool.count()})  ·  история: +{recorded}  ·  "
