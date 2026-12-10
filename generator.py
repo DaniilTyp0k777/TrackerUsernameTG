@@ -1,20 +1,26 @@
 """
-generator.py — генерация «красивых» юзернеймов для Telegram.
+generator.py — генерация ликвидных юзернеймов для Telegram.
 
 Стратегии:
+  * market      — «как то, что уже продалось» на Fragment: корень дорогой продажи
+                  (@crypto за 153k) + ликвидный суффикс/префикс -> cryptolord,
+                  cryptowave, cryptofund, mycrypto;
+  * themed      — склейка реальных слов IT / крипта / финансы: webpay, tokenbank;
+  * word        — реальное слово целиком (wallet, invoice) — дороже всего;
   * portmanteau — склейка двух слов: dark + pilot -> darkpilot,
                   корень + слово: crypto -> crypt + lord -> cryptlord,
                   склейка с наложением: neon + onyx -> neonyx;
   * affix       — популярные приставки/суффиксы: wolf_dev, the_real_zen, x_neo;
-  * leet        — лит-спик с сохранением читаемости: hacker -> h4ck3r;
-  * short       — произносимые слоги: vyn, kro, zex -> vyna, krox, zexor.
+  * leet        — лит-спик, только для длинных слов (7+ букв): blockchain -> bl0ckchain.
+
+Бессмысленные слоги (vyna, zexor) и лит-спик коротких слов убраны:
+на Fragment такие ники не продаются.
 
 Ограничения Telegram, которые учитывает генератор:
   * только a-z, 0-9 и "_", первый символ — обязательно буква
     (поэтому "elite -> 3lit3" недопустимо, генератор сделает "el1t3");
   * обычный юзернейм — от 5 символов; 4-символьные существуют только как
-    коллекционные на Fragment; 3-символьных юзернеймов в Telegram нет вообще,
-    поэтому 3-буквенные слоги используются как основа для 4-5-буквенных ников;
+    коллекционные на Fragment;
   * нельзя "__" подряд и "_" в конце.
 """
 from __future__ import annotations
@@ -25,32 +31,33 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from wordlists import flatten, load_dictionary
+from wordlists import PREMIUM_CATEGORIES, flatten, load_dictionary, words_by_category
 
 # ---------------------------------------------------------------------------
-# Константы алфавита
+# Константы
 # ---------------------------------------------------------------------------
-VOWELS = "aeiouy"                       # "y" считаем гласной: vyn, kyra
-ONSET = "bdfghjklmnprstvzx"             # согласные в начале слога (без q, c, w)
-CODA = "bdfgklmnprstvxz"                # согласные в конце слога (без h, j)
-CLUSTERS = [                            # благозвучные начала: kro, dra, sky...
-    "br", "bl", "cr", "dr", "fr", "fl", "gr", "gl", "kr", "kl",
-    "pr", "pl", "sk", "sl", "sn", "st", "tr", "vr",
-]
-
-# Шаблоны слогов: C — согласная, K — кластер, V — гласная, E — конечная согласная.
-SHORT_PATTERNS = {
-    3: ["CVE", "KV"],                   # vyn, zex, kro (только как основа)
-    4: ["CVCV", "KVE", "VCVE"],         # vyna, krox, axon
-    5: ["CVCVE", "KVCV", "CVECV"],      # zexor, kroma, zenko
-}
+VOWELS = "aeiouy"
 
 # Аффиксы. Первые — из ТЗ, остальные — популярные дополнения.
 PREFIXES = ["the_real_", "x_", "its_", "im_", "real_", "mr_"]
 SUFFIXES = ["_dev", "_gg", "_hq", "_io", "_x", "_pro", "_ton", "_eth", "hq", "io", "gg", "x"]
 
+# Ликвидные суффиксы/префиксы для market-стратегии: так устроены дорогие
+# составные ники на Fragment (cryptofund, cryptodev, livechart, mywallet, easypay).
+MARKET_SUFFIXES = [
+    "lord", "wave", "fund", "bank", "pay", "hub", "lab", "labs", "dao", "club",
+    "pro", "king", "zone", "max", "app", "bot", "ai", "team", "capital", "market",
+    "swap", "world", "city", "base", "land", "news", "chat", "shop", "store",
+    "trade", "cash", "coin", "wallet", "house", "life", "verse", "guru", "star",
+    "boss", "deal", "deals", "link", "card", "box", "dev", "code", "studio",
+]
+MARKET_PREFIXES = ["my", "the", "get", "go", "pro", "top", "best", "real", "meta",
+                   "super", "mega", "smart", "easy", "fast", "open", "web", "ton"]
+
 # Лит-спик: только «читаемые» замены. g->9, b->8 и т.п. не используем — их хуже читают.
 LEET = {"a": "4", "e": "3", "i": "1", "o": "0", "s": "5", "t": "7"}
+# Лит-спик снижает цену, поэтому применяется только к длинным словам.
+LEET_MIN_WORD = 7
 
 # Валидный юзернейм Telegram: буква в начале, затем a-z/0-9/_, без "_" в конце.
 VALID_RE = re.compile(r"^[a-z][a-z0-9_]*[a-z0-9]$")
@@ -62,7 +69,7 @@ class Candidate:
     """Сгенерированный ник и стратегия, которой он получен."""
 
     username: str
-    kind: str  # portmanteau | affix | leet | short
+    kind: str  # market | themed | word | portmanteau | affix | leet
 
 
 def is_valid_username(name: str) -> bool:
@@ -75,10 +82,13 @@ def is_valid_username(name: str) -> bool:
 
 
 class UsernameGenerator:
-    """Генератор мутаций, портманто, аффиксов, лит-спика и коротких слогов."""
+    """Генератор ников: рыночные корни Fragment, реальные слова, склейки, аффиксы."""
 
     # Доля каждой стратегии в итоговой пачке (нормализуется автоматически).
-    DEFAULT_MIX = {"portmanteau": 0.40, "short": 0.25, "leet": 0.20, "affix": 0.15}
+    # Классический режим (как раньше, но без бессмысленных слогов):
+    DEFAULT_MIX = {"portmanteau": 0.40, "themed": 0.25, "affix": 0.20, "leet": 0.15}
+    # Smart Generate — только ликвидные стратегии:
+    SMART_MIX = {"market": 0.55, "themed": 0.25, "word": 0.10, "portmanteau": 0.10}
 
     def __init__(
         self,
@@ -86,12 +96,25 @@ class UsernameGenerator:
         seed: int | None = None,
         min_length: int = 4,
         max_length: int = 14,
+        patterns: list[tuple[str, float]] | None = None,
     ) -> None:
+        """
+        patterns — [(корень, вес)] из FragmentDB.get_top_patterns().root_weights():
+        корни дорогих продаж, на основе которых строятся market-ники.
+        """
         self.rng = random.Random(seed)
         self.dictionary = load_dictionary(dictionary_dir)
         self.words = sorted(flatten(self.dictionary))
         self.min_length = max(MIN_LEN, min_length)
         self.max_length = min(MAX_LEN, max_length)
+        self._pools: dict[object, list[str]] = {}   # кэш выборок слов по длине
+
+        # Тематические слова (IT / крипта / финансы) и реальные существительные.
+        self.premium = sorted(w for w in words_by_category(self.dictionary, PREMIUM_CATEGORIES)
+                              if len(w) >= 3)
+        self.real_words = sorted(set(self.premium) | set(self.dictionary.get("nouns", [])))
+        self.patterns: list[tuple[str, float]] = []
+        self.set_patterns(patterns or [])
 
         # Индекс «первые k букв -> слова» для склеек с наложением (neon + onyx).
         self._prefix_index: dict[str, list[str]] = defaultdict(list)
@@ -112,16 +135,73 @@ class UsernameGenerator:
 
     def _pick(self, min_len: int = 2, max_len: int = 12) -> str:
         """Случайное слово из словаря с ограничением длины."""
-        while True:
-            word = self.rng.choice(self.words)
-            if min_len <= len(word) <= max_len:
-                return word
+        key = (min_len, max_len)
+        if key not in self._pools:
+            self._pools[key] = [w for w in self.words if min_len <= len(w) <= max_len] or self.words
+        return self.rng.choice(self._pools[key])
 
     def _fits(self, name: str) -> bool:
         return self.min_length <= len(name) <= self.max_length and is_valid_username(name)
 
+    def set_patterns(self, patterns: list[tuple[str, float]]) -> None:
+        """
+        Принимает корни дорогих продаж. Берем только реальные слова из словаря
+        (иначе «danbao» за 1.58M породит мусор вроде danbaolord).
+        """
+        known = set(self.words)
+        self.patterns = [(r, max(float(w), 0.1)) for r, w in patterns if r in known and r.isalpha()]
+        if not self.patterns:
+            # Базы Fragment нет — опираемся на тематический словарь с равными весами.
+            self.patterns = [(w, 1.0) for w in self.premium if 3 <= len(w) <= 7]
+
     # ------------------------------------------------------------------
-    # 1. Портманто (склейки)
+    # 1. Market — по образцу дорогих продаж Fragment
+    # ------------------------------------------------------------------
+    def _pattern_root(self) -> str:
+        roots, weights = zip(*self.patterns)
+        return self.rng.choices(roots, weights)[0]
+
+    def market(self) -> str:
+        """
+        Корень дорогой продажи + ликвидный аффикс:
+        @crypto (153k) -> cryptolord, cryptowave, cryptofund, mycrypto.
+        """
+        root = self._pattern_root()
+        roll = self.rng.random()
+        if roll < 0.70:
+            suffix = self.rng.choice(MARKET_SUFFIXES)
+            if root.endswith(suffix):
+                return ""
+            return root + suffix
+        if roll < 0.85:
+            return self.rng.choice(MARKET_PREFIXES) + root
+        # Два рыночных корня: bank + chat -> bankchat
+        other = self._pattern_root()
+        return "" if other == root else root + other
+
+    # ------------------------------------------------------------------
+    # 2. Themed — склейка реальных тематических слов
+    # ------------------------------------------------------------------
+    def themed(self) -> str:
+        """IT / крипта / финансы + реальное слово: webpay, tokenbank, codehub."""
+        a = self.rng.choice(self.premium)
+        b = self.rng.choice(self.real_words)
+        if a == b:
+            return ""
+        return a + b if self.rng.random() < 0.6 else b + a
+
+    # ------------------------------------------------------------------
+    # 3. Word — реальное слово целиком
+    # ------------------------------------------------------------------
+    def word(self) -> str:
+        """Реальное слово (5-9 букв). Свободные такие редки, но стоят дороже всего."""
+        if "word" not in self._pools:
+            self._pools["word"] = [w for w in self.real_words if 5 <= len(w) <= 9]
+        candidates = self._pools["word"]
+        return self.rng.choice(candidates) if candidates else ""
+
+    # ------------------------------------------------------------------
+    # 4. Портманто (склейки)
     # ------------------------------------------------------------------
     def portmanteau(self) -> str:
         """Склеивает два слова одним из трех способов."""
@@ -146,7 +226,7 @@ class UsernameGenerator:
         return self.root(a) + b               # crypto + lord -> cryptlord
 
     # ------------------------------------------------------------------
-    # 2. Аффиксы
+    # 5. Аффиксы
     # ------------------------------------------------------------------
     def with_affix(self) -> str:
         """Слово (или короткая склейка) + приставка или суффикс."""
@@ -156,7 +236,7 @@ class UsernameGenerator:
         return base + self.rng.choice(SUFFIXES)       # wolf_dev, neonhq
 
     # ------------------------------------------------------------------
-    # 3. Лит-спик
+    # 6. Лит-спик (только длинные слова)
     # ------------------------------------------------------------------
     def leetify(self, word: str, replace_all: bool | None = None) -> str | None:
         """
@@ -180,39 +260,11 @@ class UsernameGenerator:
         return "".join(chars)
 
     def leet(self) -> str | None:
-        base = self._pick(4, 9) if self.rng.random() < 0.6 else self.portmanteau()
+        """Лит-спик только для длинных слов: для 4-6 букв он превращает ник в мусор."""
+        base = self._pick(LEET_MIN_WORD, 12) if self.rng.random() < 0.6 else self.portmanteau()
+        if len(base) < LEET_MIN_WORD:
+            return None
         return self.leetify(base)
-
-    # ------------------------------------------------------------------
-    # 4. Короткие произносимые комбинации
-    # ------------------------------------------------------------------
-    def _syllable(self, pattern: str) -> str:
-        out = []
-        for ch in pattern:
-            if ch == "C":
-                out.append(self.rng.choice(ONSET))
-            elif ch == "K":
-                out.append(self.rng.choice(CLUSTERS))
-            elif ch == "V":
-                # "y" реже остальных, чтобы не было перебора yy
-                out.append(self.rng.choice("aaeeiioouuy"))
-            elif ch == "E":
-                out.append(self.rng.choice(CODA))
-        return "".join(out)
-
-    def short(self) -> str:
-        """
-        4-5-буквенный произносимый ник. 3-буквенные слоги (vyn, kro, zex)
-        генерируются как основа и дополняются до допустимой длины.
-        """
-        roll = self.rng.random()
-        if roll < 0.35:
-            # 3-буквенный слог + гласная/согласная -> 4 буквы (vyn -> vyna)
-            base = self._syllable(self.rng.choice(SHORT_PATTERNS[3]))
-            tail = self.rng.choice(VOWELS[:5]) if base[-1] not in VOWELS else self.rng.choice(CODA)
-            return base + tail
-        length = 4 if roll < 0.55 else 5
-        return self._syllable(self.rng.choice(SHORT_PATTERNS[length]))
 
     # ------------------------------------------------------------------
     # Основной метод
@@ -220,16 +272,21 @@ class UsernameGenerator:
     def generate(self, count: int = 1000, mix: dict[str, float] | None = None) -> list[Candidate]:
         """
         Генерирует `count` уникальных валидных ников.
-        `mix` — доли стратегий, например {"portmanteau": 0.5, "short": 0.5}.
+        `mix` — доли стратегий, например UsernameGenerator.SMART_MIX
+        или {"market": 0.7, "themed": 0.3}.
         """
         mix = mix or self.DEFAULT_MIX
         makers = {
+            "market": self.market,
+            "themed": self.themed,
+            "word": self.word,
             "portmanteau": self.portmanteau,
             "affix": self.with_affix,
             "leet": self.leet,
-            "short": self.short,
         }
         kinds = [k for k in mix if k in makers and mix[k] > 0]
+        if not kinds:
+            raise ValueError(f"Неизвестные стратегии в mix: {list(mix)}")
         weights = [mix[k] for k in kinds]
 
         seen: set[str] = set()
@@ -251,6 +308,6 @@ class UsernameGenerator:
 
 if __name__ == "__main__":
     # Быстрая проверка: python generator.py
-    gen = UsernameGenerator(seed=42)
-    for cand in gen.generate(30):
+    gen = UsernameGenerator(seed=42, min_length=5)
+    for cand in gen.generate(30, UsernameGenerator.SMART_MIX):
         print(f"{cand.kind:12} {cand.username}")
